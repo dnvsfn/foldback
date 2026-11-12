@@ -1,0 +1,99 @@
+# foldback
+
+A sheet of paper that remembers every fold.
+
+It folds itself under a desk lamp, holds the form, unfolds, and every fold it
+made stays on the flat sheet as a crease, drawn in origami notation. Over an
+evening the sheet becomes a crease pattern written by its own history. Made for
+the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
+
+![the sheet mid-fold](docs/fold.png)
+
+## Concept
+
+- **Premise.** A crease pattern is usually a plan: the diagram you fold from.
+  Here it is a record: the diagram the folding leaves behind.
+- **Sources.** Paper folding and plotter drawing: flat crease pattern becoming
+  form, with the diagram in view.
+- **The turn.** A physical folded piece can show only one state. In motion the
+  history adds up: each cycle folds, unfolds, and inks what it did.
+- **Composition.** The diagram is the object. Each cycle opens on the sheet
+  seen straight down as a drawing, then the camera leans back and the drawing
+  becomes paper on a desk, folds, unfolds, and settles back into the drawing
+  with the new creases in it.
+- **The name.** Paper folding back on itself; in audio, foldback is what the
+  room plays back to you.
+
+## Rules
+
+- **Every fold is an origami move.** Fold lines come from the Huzita-Hatori
+  axioms applied to the paper's current landmarks (outline corners, midpoints,
+  earlier layer corners): fold through two landmarks, bring one landmark onto
+  another, or lay one edge onto another. Each fold turns over between 15% and
+  half of the current outline. So the pattern grows the way a real one does,
+  in quarter grids, diagonals and 22.5° families.
+- **Notation.** Valley folds are dashed, mountain folds dash-dot, as seen from
+  the front of the sheet. The back shows the ink faintly through the paper.
+- **Ink darkness = how recent.** The newest creases are darkest and fade over
+  about three cycles to a faint floor. Folds that keep coming back (midlines,
+  diagonals) stack up and wear into solid lines, the way a much-used crease
+  would. After an evening (about 250 cycles):
+
+![a sheet after an evening](docs/evening.png)
+
+- **Light from the subject.** Off-white paper, one tungsten lamp whose pool
+  drifts slowly over the evening, a dark desk, cool fill in the shadows. No
+  palette beyond what that scene is.
+
+## Keys
+
+| Brick | Keyboard | |
+|---|---|---|
+| A | space | get on with it (skip to the end of the current move) |
+| X | d | stay in the diagram view |
+| Start | p | pause |
+| hold Y 2 s | hold n 2 s | new sheet; the old drawing is kept as `data/sheets/sheet-NNN.png` |
+| B or Menu | Esc or q | quit (the sheet is saved) |
+
+The sheet persists between runs in `data/sheet.txt`, written after every cycle.
+Starting a new sheet never deletes the old one: it is archived first.
+
+## Run
+
+```
+cargo run --release              # Mac: a 1024x768 window (needs `brew install sdl2`)
+foldback --help
+```
+
+SDL2 is loaded at runtime (`src/sdl.rs`), not linked, so one build works with
+whatever libSDL2 the machine has. On the Brick that is the same library NextUI
+draws with; buttons come through SDL's joystick API with NextUI's numbering.
+
+## Checks
+
+```
+cargo test
+foldback --fresh --seed 7 --frames /tmp/fb --at 0,15,20,30     # PNG frames, no window
+foldback --fresh --cycles 250 --diagram /tmp/evening.png       # an evening, headless
+foldback --bench 150                                           # ms per frame mid-fold
+```
+
+The tests check that paper area is conserved through every fold, that creases
+stay on the sheet, that the first fold of a fresh sheet runs edge to edge, that
+the paper stays on screen through whole cycles, and that inking fold by fold
+gives the same pixels as inking everything at once.
+
+## Brick
+
+```
+./deploy-brick.sh
+```
+
+Builds for `aarch64-unknown-linux-gnu.2.17` (an old glibc baseline, so it runs
+whatever the firmware's glibc is), copies `foldback` and `launch.sh` to
+`/mnt/SDCARD/Tools/tg5040/Foldback.pak/`, and checks the copy by md5. It then
+shows up under Tools. Output goes to `Foldback.pak/log.txt`.
+
+The render is software (about 3 ms a frame on an M-series Mac, so roughly 25 ms
+on the Brick's Cortex-A53); frames are capped at 30 fps, and while the diagram
+view is still nothing is redrawn, to save battery.
