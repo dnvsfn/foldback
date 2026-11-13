@@ -585,29 +585,49 @@ impl Renderer {
     }
 
     /// Darken whatever is under a world-space polygon cast along the lamp ray
-    /// onto the plane z = `z0`. Three offsets make a soft edge.
+    /// onto the plane z = `z0`. The shadow is cast twice, from a smaller and a
+    /// larger lamp spread; between the two outlines it fades out smoothly, so
+    /// the edge is crisp where the paper touches down and soft where it is
+    /// held high.
     pub fn shadow(&self, fb: &mut [u32], pts: &[[f64; 3]], z0: f64, cam: &Cam, lamp: &Lamp, strength: f32) {
         let l = lamp.dir;
-        for (i, spread) in [0.85, 1.0, 1.18].into_iter().enumerate() {
-            let scr: Option<Vec<(f64, f64)>> = pts
-                .iter()
+        let cast = |spread: f64, lift: f64| -> Option<Vec<(f64, f64)>> {
+            pts.iter()
                 .map(|p| {
-                    let h = (p[2] - z0).max(0.0) * spread + 0.004 * (i as f64 + 1.0);
+                    let h = (p[2] - z0).max(0.0) * spread + lift;
                     cam.project([p[0] - l[0] / l[2] * h, p[1] - l[1] / l[2] * h, z0])
                 })
-                .collect();
-            let Some(scr) = scr else { continue };
-            let hull = hull2(&scr);
-            let k = 1.0 - strength / 3.0;
-            // Multiply each channel by k in integers: k256 / 256.
-            let k256 = (k * 256.0) as u32;
-            par_spans(fb, self.w, self.h, &hull, |_, xa, xb, row| {
-                for p in &mut row[xa..=xb] {
-                    let c = *p;
-                    *p = ((((c >> 16) & 255) * k256 >> 8) << 16) | ((((c >> 8) & 255) * k256 >> 8) << 8) | ((c & 255) * k256 >> 8);
+                .collect()
+        };
+        let (Some(inner), Some(mut outer)) = (cast(0.78, 0.002), cast(1.3, 0.011)) else { return };
+        let inner = hull2(&inner);
+        outer.extend_from_slice(&inner);
+        let outer = hull2(&outer);
+        let (Some(ei), Some(eo)) = (edges(&inner), edges(&outer)) else { return };
+        // The core matches three stacked passes of strength / 3.
+        let core = 1.0 - (1.0 - strength as f64 / 3.0).powi(3);
+        let dark = (256.0 * (1.0 - core)) as u32;
+        // Inside the inner outline the shadow is flat: those pixels skip the
+        // distance work (most of a large shadow on the uConsole).
+        let mut solid = vec![(1usize, 0usize); self.h];
+        fill_spans(&inner, self.w, self.h, |y, xa, xb| solid[y] = (xa, xb));
+        let mul = |c: u32, k: u32| ((((c >> 16) & 255) * k >> 8) << 16) | ((((c >> 8) & 255) * k >> 8) << 8) | ((c & 255) * k >> 8);
+        par_spans(fb, self.w, self.h, &outer, |y, xa, xb, row| {
+            let yc = y as f64 + 0.5;
+            let (sa, sb) = solid[y];
+            for (x, p) in row.iter_mut().enumerate().take(xb + 1).skip(xa) {
+                if x >= sa && x <= sb {
+                    *p = mul(*p, dark);
+                    continue;
                 }
-            });
-        }
+                let q = (x as f64 + 0.5, yc);
+                let d_out = depth(&eo, q).max(0.0);
+                let d_in = (-depth(&ei, q)).max(0.0);
+                let s = d_out / (d_out + d_in + 1e-9);
+                let s = s * s * (3.0 - 2.0 * s);
+                *p = mul(*p, (256.0 * (1.0 - core * s)) as u32);
+            }
+        });
     }
 
     /// A candidate fold line drawn over the paper while a person chooses: the
@@ -803,6 +823,37 @@ fn cov(t: f64, k: f64, half: f64) -> f32 {
 #[cfg(test)]
 fn grid_cov(g: f64, spacing: f64, per_px: f64, half: f64) -> f32 {
     cov(g / spacing, spacing / per_px, half)
+}
+
+/// A convex screen polygon as inward edge lines (nx, ny, c): n . p - c is the
+/// distance inside past that edge.
+fn edges(poly: &[(f64, f64)]) -> Option<Vec<(f64, f64, f64)>> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+    let cen = poly.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0 / n as f64, a.1 + p.1 / n as f64));
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let (mut nx, mut ny) = (-dy / len, dx / len);
+        if nx * (cen.0 - a.0) + ny * (cen.1 - a.1) < 0.0 {
+            (nx, ny) = (-nx, -ny);
+        }
+        out.push((nx, ny, nx * a.0 + ny * a.1));
+    }
+    (out.len() >= 3).then_some(out)
+}
+
+/// How far inside a convex polygon a point is (negative outside; outside a
+/// corner this underestimates, which only narrows the fade a little there).
+fn depth(edges: &[(f64, f64, f64)], q: (f64, f64)) -> f64 {
+    edges.iter().map(|e| e.0 * q.0 + e.1 * q.1 - e.2).fold(f64::INFINITY, f64::min)
 }
 
 fn hull2(p: &[(f64, f64)]) -> Vec<(f64, f64)> {
