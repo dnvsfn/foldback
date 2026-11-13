@@ -8,4 +8,5 @@ export FOLDBACK_DATA="$DIR/data"
 export FOLDBACK_PAD=nextui
 # NextUI draws through the system libSDL2; look where NextUI and stock firmware keep it.
 export LD_LIBRARY_PATH="${SYSTEM_PATH:+$SYSTEM_PATH/lib:}/usr/trimui/lib:/usr/lib:$LD_LIBRARY_PATH"
-./foldback > "$DIR/log.txt" 2>&1
+# Save and quit after 30 minutes with no button pressed, so the Brick can sleep.
+./foldback --idle 30 > "$DIR/log.txt" 2>&1

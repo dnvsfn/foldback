@@ -31,6 +31,8 @@ usage: foldback [options]
   --size WxH         draw at this size (default: the screen's own when
                      fullscreen, else 1024x768, the Brick's)
   --fresh            start a new sheet without archiving the current one
+  --idle MINUTES     save and quit after this long with no button pressed
+                     (the Brick's launcher uses 30 so the battery isn't drained)
 
 checks (no window):
   --frames DIR --at T1,T2,...   write PNG frames at those seconds
@@ -38,7 +40,9 @@ checks (no window):
   --bench N                     time N frames of a fold, and a full redraw
 
 keys:  A/space advance · X/d hold the diagram · Start/p pause
-       hold Y/n 2 s: new sheet (the old drawing is kept as a PNG) · B/Menu/Esc quit
+       L1/s save the crease drawing · R1/f save the frame
+       hold Y/n 2 s: new sheet (the old drawing is kept as a PNG)
+       B/Menu/Esc/q quit · power button: save and quit
 ";
 
 struct Args {
@@ -53,6 +57,7 @@ struct Args {
     diagram: Option<PathBuf>,
     bench: Option<usize>,
     size: Option<(usize, usize)>,
+    idle: Option<f64>,
 }
 
 fn args() -> Result<Args, String> {
@@ -68,6 +73,7 @@ fn args() -> Result<Args, String> {
         diagram: None,
         bench: None,
         size: None,
+        idle: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -89,6 +95,10 @@ fn args() -> Result<Args, String> {
             "--cycles" => a.cycles = Some(val()?.parse().map_err(|_| "bad cycle count")?),
             "--diagram" => a.diagram = Some(val()?.into()),
             "--bench" => a.bench = Some(val()?.parse().map_err(|_| "bad frame count")?),
+            "--idle" => {
+                let m: f64 = val()?.parse().map_err(|_| "--idle wants minutes")?;
+                a.idle = (m > 0.0).then_some(m);
+            }
             "--size" => {
                 let v = val()?;
                 let (w, h) = v.split_once('x').ok_or("--size wants WxH, like 1280x720")?;
@@ -148,14 +158,19 @@ fn write_png(path: &Path, px: &[u32], w: usize, h: usize) -> std::io::Result<()>
     wr.write_image_data(&bytes).map_err(std::io::Error::other)
 }
 
-/// Keep the finished drawing: sheets/sheet-001.png, -002, ...
-fn archive(data: &Path, r: &Renderer) -> Option<PathBuf> {
-    let dir = data.join("sheets");
+/// Write an image as `<data>/<folder>/<name>-001.png`, the next free number.
+fn keep(data: &Path, folder: &str, name: &str, px: &[u32], w: usize, h: usize) -> Option<PathBuf> {
+    let dir = data.join(folder);
     std::fs::create_dir_all(&dir).ok()?;
-    let n = (1..10000).find(|i| !dir.join(format!("sheet-{i:03}.png")).exists())?;
-    let p = dir.join(format!("sheet-{n:03}.png"));
-    write_png(&p, &r.front, TEX, TEX).ok()?;
+    let n = (1..100_000).find(|i| !dir.join(format!("{name}-{i:03}.png")).exists())?;
+    let p = dir.join(format!("{name}-{n:03}.png"));
+    write_png(&p, px, w, h).ok()?;
     Some(p)
+}
+
+/// Keep the finished drawing when a new sheet starts: sheets/sheet-001.png, ...
+fn archive(data: &Path, r: &Renderer) -> Option<PathBuf> {
+    keep(data, "sheets", "sheet", &r.front, TEX, TEX)
 }
 
 struct Engine {
@@ -345,6 +360,7 @@ fn main() {
     let mut e = Engine::new(&s);
     let mut last = Instant::now();
     let mut y_down: Option<Instant> = None;
+    let mut last_input = Instant::now();
     // FOLDBACK_DEBUG=1 logs inputs and segment changes (to log.txt on the Brick).
     let debug = std::env::var_os("FOLDBACK_DEBUG").is_some();
     let started = Instant::now();
@@ -352,7 +368,11 @@ fn main() {
     // Once a minute, how long frames took (to log.txt on the Brick).
     let (mut drawn, mut draw_ms, mut worst_ms, mut since) = (0u32, 0.0f64, 0.0f64, Instant::now());
     'run: loop {
-        for i in sdl.events() {
+        let events = sdl.events();
+        if !events.is_empty() {
+            last_input = Instant::now();
+        }
+        for i in events {
             if debug {
                 eprintln!("foldback: {:7.2}s input {i:?} during {}", started.elapsed().as_secs_f64(), s.segment());
             }
@@ -363,6 +383,25 @@ fn main() {
                 sdl::Input::Pause => s.paused = !s.paused,
                 sdl::Input::NewDown => y_down = Some(Instant::now()),
                 sdl::Input::NewUp => y_down = None,
+                sdl::Input::Power => {
+                    eprintln!("foldback: power button, saving and quitting");
+                    break 'run;
+                }
+                sdl::Input::SaveDrawing => match keep(&a.data, "drawings", "drawing", &e.r.front, TEX, TEX) {
+                    Some(p) => eprintln!("foldback: saved {}", p.display()),
+                    None => eprintln!("foldback: could not save the drawing in {}", a.data.display()),
+                },
+                sdl::Input::SaveFrame => match keep(&a.data, "frames", "frame", &e.fb, w, h) {
+                    Some(p) => eprintln!("foldback: saved {}", p.display()),
+                    None => eprintln!("foldback: could not save the frame in {}", a.data.display()),
+                },
+                sdl::Input::Other => {}
+            }
+        }
+        if let Some(m) = a.idle {
+            if last_input.elapsed() >= Duration::from_secs_f64(m * 60.0) {
+                eprintln!("foldback: no buttons for {m} minutes, saving and quitting");
+                break 'run;
             }
         }
         if y_down.is_some_and(|t| t.elapsed() >= Duration::from_secs(2)) {
