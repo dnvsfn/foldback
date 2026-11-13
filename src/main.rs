@@ -36,10 +36,13 @@ usage: foldback [options]
 
 checks (no window):
   --frames DIR --at T1,T2,...   write PNG frames at those seconds
+  --press T:KEY,...             with --frames: press left/right/a at those seconds
   --cycles N --diagram FILE     run N cycles headless, write the crease drawing
   --bench N                     time N frames of a fold, and a full redraw
 
-keys:  A/space advance · X/d hold the diagram · Start/p pause
+keys:  arrows/D-pad: choose the next fold yourself (A confirms; left alone
+       for 8 s it picks the highlighted one); your folds are inked in red
+       A/space advance · X/d hold the diagram · Start/p pause
        L1/s save the crease drawing · R1/f save the frame
        hold Y/n 2 s: new sheet (the old drawing is kept as a PNG)
        B/Menu/Esc/q quit · power button: save and quit
@@ -58,6 +61,7 @@ struct Args {
     bench: Option<usize>,
     size: Option<(usize, usize)>,
     idle: Option<f64>,
+    press: Vec<(f64, String)>,
 }
 
 fn args() -> Result<Args, String> {
@@ -74,6 +78,7 @@ fn args() -> Result<Args, String> {
         bench: None,
         size: None,
         idle: None,
+        press: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -95,6 +100,16 @@ fn args() -> Result<Args, String> {
             "--cycles" => a.cycles = Some(val()?.parse().map_err(|_| "bad cycle count")?),
             "--diagram" => a.diagram = Some(val()?.into()),
             "--bench" => a.bench = Some(val()?.parse().map_err(|_| "bad frame count")?),
+            "--press" => {
+                for item in val()?.split(',') {
+                    let (t, k) = item.split_once(':').ok_or("--press wants TIME:KEY,...")?;
+                    let k = k.trim().to_lowercase();
+                    if !["left", "right", "a"].contains(&k.as_str()) {
+                        return Err(format!("--press: unknown key {k} (left, right, a)"));
+                    }
+                    a.press.push((t.trim().parse().map_err(|_| "bad --press time")?, k));
+                }
+            }
             "--idle" => {
                 let m: f64 = val()?.parse().map_err(|_| "--idle wants minutes")?;
                 a.idle = (m > 0.0).then_some(m);
@@ -305,12 +320,31 @@ fn main() {
         let mut e = Engine::new(&s);
         let mut times = a.at.clone();
         times.sort_by(f64::total_cmp);
+        let mut presses = a.press.clone();
+        presses.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut presses = presses.into_iter().peekable();
         let mut t = 0.0;
         for target in times {
             while t + 1e-9 < target {
                 let dt = (target - t).min(1.0 / 30.0);
                 s.advance(dt);
                 t += dt;
+                while presses.peek().is_some_and(|p| p.0 <= t) {
+                    let (_, k) = presses.next().unwrap();
+                    match k.as_str() {
+                        "left" => {
+                            s.steer(scene::Steer::Prev);
+                        }
+                        "right" => {
+                            s.steer(scene::Steer::Next);
+                        }
+                        _ => {
+                            if !s.steer(scene::Steer::Confirm) {
+                                s.skip();
+                            }
+                        }
+                    }
+                }
             }
             e.frame(&mut s);
             let p = dir.join(format!("frame-{:07.2}.png", target));
@@ -409,7 +443,7 @@ fn main() {
     }
 
     let mut sdl = sdl.expect("opened above");
-    eprintln!("foldback: drawing at {w}x{h}");
+    eprintln!("foldback: drawing at {w}x{h}, gamepad {:?}", sdl.pad);
     let mut e = Engine::new(&s);
     e.ink_in_background();
     let mut last = Instant::now();
@@ -432,7 +466,18 @@ fn main() {
             }
             match i {
                 sdl::Input::Quit => break 'run,
-                sdl::Input::Advance => s.skip(),
+                sdl::Input::Advance => {
+                    // A confirms a fold being chosen; otherwise it skips ahead.
+                    if !s.steer(scene::Steer::Confirm) {
+                        s.skip();
+                    }
+                }
+                sdl::Input::Left | sdl::Input::Up => {
+                    s.steer(scene::Steer::Prev);
+                }
+                sdl::Input::Right | sdl::Input::Down => {
+                    s.steer(scene::Steer::Next);
+                }
                 sdl::Input::Diagram => s.diagram_lock = !s.diagram_lock,
                 sdl::Input::Pause => s.paused = !s.paused,
                 sdl::Input::NewDown => y_down = Some(Instant::now()),
