@@ -2,6 +2,8 @@
 name = "foldback"
 version = "0.1.0"
 edition = "2024"
+description = "A sheet of paper that remembers every fold"
+publish = false
 
 [dependencies]
 libloading = "0.9.0"
