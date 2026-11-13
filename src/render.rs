@@ -16,6 +16,9 @@ pub type Rgb = [f32; 3];
 
 const PAPER: Rgb = [0.975, 0.972, 0.962];
 const INK: Rgb = [0.17, 0.165, 0.19];
+/// The second pen: folds a person chose are marked in red pencil, the way a
+/// folder marks a diagram by hand.
+const HAND: Rgb = [0.58, 0.13, 0.11];
 /// A grey self-healing cutting mat and its printed grid.
 const MAT: Rgb = [0.40, 0.41, 0.42];
 const MAT_LINE: Rgb = [0.80, 0.81, 0.82];
@@ -570,6 +573,20 @@ impl Renderer {
         }
     }
 
+    /// A candidate fold line drawn over the paper while a person chooses: the
+    /// selected one in red pencil, solid; the others in faint graphite dashes.
+    pub fn guide(&self, fb: &mut [u32], a: (f64, f64), b: (f64, f64), selected: bool) {
+        let (ink, alpha, width) = if selected { (HAND, 0.9f32, 2.0) } else { (INK, 0.45f32, 1.3) };
+        let sw = self.w;
+        aa_line(a, b, width, sw, self.h, |x, y, cov, along| {
+            if selected || along.rem_euclid(14.0) < 8.0 {
+                let p = unpack(fb[y * sw + x]);
+                let t = cov * alpha;
+                fb[y * sw + x] = pack(std::array::from_fn(|j| p[j] * (1.0 - t) + ink[j] * t));
+            }
+        });
+    }
+
     /// The paper's cut edge, a thin line a little darker than the paper.
     pub fn outline(&self, fb: &mut [u32], f: &Facet, cam: &Cam, alpha: f32) {
         let scr: Option<Vec<(f64, f64)>> = f.poly.iter().map(|&p| cam.project(f.at(p))).collect();
@@ -659,13 +676,14 @@ fn stroke(front: &mut [u32], back: &mut [u32], c: &Crease, alpha: f32) {
     let s = TEX as f64;
     let (a, b) = ((c.a.x * s, (1.0 - c.a.y) * s), (c.b.x * s, (1.0 - c.b.y) * s));
     let kind = c.kind;
+    let ink = if c.by_hand { HAND } else { INK };
     for (tex, k) in [(front, 1.0f32), (back, 0.22)] {
         aa_line(a, b, 2.2, TEX, TEX, |x, y, cov, along| {
             if inked(kind, along) {
                 let i = y * TEX + x;
                 let p = unpack(tex[i]);
                 let t = alpha * k * cov;
-                tex[i] = pack(std::array::from_fn(|j| p[j] * (1.0 - t) + INK[j] * t));
+                tex[i] = pack(std::array::from_fn(|j| p[j] * (1.0 - t) + ink[j] * t));
             }
         });
     }
@@ -758,7 +776,7 @@ mod tests {
     #[test]
     fn settled_layer_matches_a_full_redraw() {
         use crate::geom::v2;
-        let mk = |born: u32, y: f64| Crease { a: v2(0.0, y), b: v2(1.0, y + 0.1), kind: Kind::Valley, born };
+        let mk = |born: u32, y: f64| Crease { a: v2(0.0, y), b: v2(1.0, y + 0.1), kind: Kind::Valley, born, by_hand: false };
         let creases: Vec<Crease> = (0..120).map(|i| mk(i, (i as f64 * 0.37) % 0.85)).collect();
         // Ink fold by fold (as the app does), then once from scratch: same result.
         let mut a = Renderer::new(W, H);
@@ -806,7 +824,7 @@ mod tests {
     fn background_inker_matches_inking_in_place() {
         use crate::geom::v2;
         let creases: Vec<Crease> =
-            (0..80).map(|i| Crease { a: v2(0.0, i as f64 / 90.0), b: v2(1.0, 0.5), kind: Kind::Mountain, born: i }).collect();
+            (0..80).map(|i| Crease { a: v2(0.0, i as f64 / 90.0), b: v2(1.0, 0.5), kind: Kind::Mountain, born: i, by_hand: false }).collect();
         let mut here = Renderer::new(W, H);
         let (tx, rx) = spawn_inker(here.paper());
         for n in [10usize, 40, 80] {
