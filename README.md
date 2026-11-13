@@ -141,7 +141,6 @@ drawn:
   hold, the pauses): `Scene::redraw_key` says when a frame would change.
 - The mat and big pieces of paper are split across up to four cores by rows
   (`FOLDBACK_THREADS` sets fewer).
-
 - Ink is drawn on its own thread, so a landing fold doesn't stall a frame, and
   the lamp is relit only in the still diagram hold.
 
@@ -149,8 +148,9 @@ On the uConsole (Cortex-A72) at 1280×720: about 8 ms for a frame of a turning
 flap, 40 ms for a full redraw while the camera moves; in a minute's run, 3
 frames over 60 ms, two of them in the still diagram hold. An evening-old sheet
 shows its ink about 2 s after opening.
-`foldback --bench 60` prints the breakdown. While running, the log gets a line
-a minute with frame times; `FOLDBACK_DEBUG=1` also logs inputs, segments and
+Motion is time-based, so a slower device drops frames rather than slowing the
+folds. Frames are capped at 30 fps. `foldback --bench 60` prints the
+breakdown. While running, the log gets a line a minute with frame times; `FOLDBACK_DEBUG=1` also logs inputs, segments and
 frames over 60 ms. To test the live loop without a window (and without taking
 a screen's keyboard focus): `SDL_VIDEODRIVER=offscreen foldback`. Headless
 frames can press keys: `--frames DIR --at 6,8 --press 1:right,7:a`.
@@ -160,5 +160,3 @@ frames can press keys: `--frames DIR --at 6,8 --press 1:right,7:a`.
 `FOLDBACK_LOOK` picks how the paper keeps its history while one is chosen: `a`
 (default) old creases fade to faint ink; `b` quieter ink and paper fibre; `c`
 every crease pressed into the paper as relief, ink only on recent folds.
-Motion is time-based, so a slower device drops frames rather than slowing the
-folds. Frames are capped at 30 fps.
