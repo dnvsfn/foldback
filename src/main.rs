@@ -182,6 +182,18 @@ struct Engine {
     ink_gen: u64,
     /// What the last drawn frame showed; an equal key means skip the redraw.
     last: Option<((usize, u64), u64, u64)>,
+    /// Live runs ink on another thread so a landing fold doesn't stutter.
+    inker: Option<Background>,
+    /// Milliseconds the last frame spent on ink, and on drawing (for slow-frame logs).
+    split: (f64, f64),
+}
+
+struct Background {
+    jobs: std::sync::mpsc::Sender<(Vec<paper::Crease>, u32)>,
+    done: std::sync::mpsc::Receiver<(Vec<u32>, Vec<u32>)>,
+    /// A job is out; another change waits for it (only the newest is worth inking).
+    busy: bool,
+    again: bool,
 }
 
 impl Engine {
@@ -189,29 +201,70 @@ impl Engine {
         let (w, h) = (scene.w, scene.h);
         let mut r = Renderer::new(w, h);
         r.light(&scene::lamp(scene.clock, w, h));
-        Engine { r, layers: scene::Layers::new(w, h), fb: vec![0; w * h], lamp_at: scene.clock, lamp_gen: 0, ink_gen: 0, last: None }
+        Engine {
+            r,
+            layers: scene::Layers::new(w, h),
+            fb: vec![0; w * h],
+            lamp_at: scene.clock,
+            lamp_gen: 0,
+            ink_gen: 0,
+            last: None,
+            inker: None,
+            split: (0.0, 0.0),
+        }
+    }
+
+    /// Ink on a background thread from now on.
+    fn ink_in_background(&mut self) {
+        let (jobs, done) = render::spawn_inker(self.r.paper());
+        self.inker = Some(Background { jobs, done, busy: false, again: false });
     }
 
     /// Draws the frame if anything changed since the last one; says whether it did.
     fn frame(&mut self, s: &mut Scene) -> bool {
-        if s.ink_dirty {
-            self.r.ink(&s.sheet.creases, s.sheet.folds.saturating_sub(1));
-            s.ink_dirty = false;
-            self.ink_gen += 1;
+        let t_ink = Instant::now();
+        let latest = s.sheet.folds.saturating_sub(1);
+        match &mut self.inker {
+            None => {
+                if s.ink_dirty {
+                    self.r.ink(&s.sheet.creases, latest);
+                    s.ink_dirty = false;
+                    self.ink_gen += 1;
+                }
+            }
+            Some(bg) => {
+                if let Ok((front, back)) = bg.done.try_recv() {
+                    self.r.set_ink(front, back);
+                    self.ink_gen += 1;
+                    bg.busy = false;
+                }
+                if s.ink_dirty {
+                    s.ink_dirty = false;
+                    bg.again = true;
+                }
+                if bg.again && !bg.busy {
+                    bg.again = false;
+                    bg.busy = bg.jobs.send((s.sheet.creases.clone(), latest)).is_ok();
+                }
+            }
         }
-        // The lamp drifts over minutes; it is relit in 20 s steps so that
-        // everything between steps can be reused.
-        if s.clock - self.lamp_at > 20.0 {
+        // The lamp drifts over the hour. Relighting costs ~120 ms on the
+        // uConsole, so it happens only in the diagram hold, where the picture
+        // is still and one slow frame can't be seen: about once a cycle.
+        if s.in_diagram_hold() && s.clock - self.lamp_at > 20.0 {
             self.lamp_at = s.clock;
             self.r.light(&scene::lamp(self.lamp_at, s.w, s.h));
             self.lamp_gen += 1;
         }
+        let ink_ms = t_ink.elapsed().as_secs_f64() * 1000.0;
         let key = (s.redraw_key(), self.ink_gen, self.lamp_gen);
         if self.last == Some(key) {
             return false;
         }
         let lamp = scene::lamp(self.lamp_at, s.w, s.h);
+        let t_draw = Instant::now();
         scene::draw(&self.r, &mut self.layers, &mut self.fb, &s.view(), &lamp, self.lamp_gen, self.ink_gen);
+        self.split = (ink_ms, t_draw.elapsed().as_secs_f64() * 1000.0);
         self.last = Some(key);
         true
     }
@@ -358,6 +411,7 @@ fn main() {
     let mut sdl = sdl.expect("opened above");
     eprintln!("foldback: drawing at {w}x{h}");
     let mut e = Engine::new(&s);
+    e.ink_in_background();
     let mut last = Instant::now();
     let mut y_down: Option<Instant> = None;
     let mut last_input = Instant::now();
@@ -442,6 +496,15 @@ fn main() {
             continue;
         }
         let ms = t_draw.elapsed().as_secs_f64() * 1000.0;
+        if debug && ms > 60.0 {
+            eprintln!(
+                "foldback: {:7.2}s slow frame {ms:.0} ms during {} (ink {:.0}, draw {:.0})",
+                started.elapsed().as_secs_f64(),
+                s.segment(),
+                e.split.0,
+                e.split.1
+            );
+        }
         (drawn, draw_ms, worst_ms) = (drawn + 1, draw_ms + ms, worst_ms.max(ms));
         sdl.present(&e.fb, w);
         let spent = now.elapsed();

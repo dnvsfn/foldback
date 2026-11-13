@@ -140,18 +140,43 @@ impl Scene {
             .collect();
         // A pause before a fold already frames that fold, so the camera
         // never moves while paper is turning.
-        self.frames = (0..own.len())
+        let mut frames: Vec<[f64; 3]> = (0..own.len())
             .map(|i| match (self.plan[i].0, self.plan.get(i + 1).map(|x| x.0)) {
                 (Seg::Rest(_), Some(Seg::Fold(_) | Seg::Unfold(_))) => own[i + 1],
                 _ => own[i],
             })
             .collect();
+        // Don't move the camera for a change you'd hardly see: keep the last
+        // framing when the new one is close, zoomed out to the wider of the
+        // two so nothing leaves the screen. Fewer moves, fewer full redraws.
+        for i in 1..frames.len() {
+            let (a, b) = (frames[i - 1], frames[i]);
+            let close = (a[0] - b[0]).abs() < 0.04 && (a[1] - b[1]).abs() < 0.04 && (a[2] / b[2] - 1.0).abs() < 0.08;
+            if close {
+                frames[i] = [a[0], a[1], a[2].min(b[2])];
+                if b[2] < a[2] {
+                    // Zooming out a little: let the earlier segments use it too,
+                    // back to the last real move, so this isn't a move either.
+                    let mut j = i;
+                    while j > 0 && frames[j - 1][..2] == a[..2] && (frames[j - 1][2] / b[2] - 1.0).abs() < 0.08 {
+                        frames[j - 1][2] = b[2];
+                        j -= 1;
+                    }
+                }
+            }
+        }
+        self.frames = frames;
     }
 
     pub fn new_sheet(&mut self) {
         self.sheet = Sheet::new();
         self.ink_dirty = true;
         self.replan();
+    }
+
+    /// True in the flat diagram hold, where nothing on screen moves.
+    pub fn in_diagram_hold(&self) -> bool {
+        self.plan[self.i].0 == Seg::Diagram
     }
 
     /// The current segment, for logs: "Fold(2) 3/14".
@@ -477,6 +502,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_reframes_are_skipped() {
+        let mut moves = 0;
+        let mut pauses = 0;
+        for seed in 1u64..40 {
+            let s = scene(seed);
+            for i in 1..s.plan.len() {
+                if matches!(s.plan[i].0, Seg::Rest(_)) {
+                    pauses += 1;
+                    if s.frames[i] != s.frames[i - 1] {
+                        moves += 1;
+                    }
+                }
+            }
+        }
+        // Count, for the record; the screen-bounds test checks nothing is cut off.
+        eprintln!("camera moves in {moves} of {pauses} pauses");
+        assert!(moves < pauses, "every pause still moves the camera");
     }
 
     #[test]
