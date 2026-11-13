@@ -1,0 +1,8 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Terminal=false
+Name=foldback
+Comment=A sheet of paper that remembers every fold
+Exec=/home/me/.local/bin/foldback
+Categories=Graphics;

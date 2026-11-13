@@ -86,6 +86,14 @@ stay on the sheet, that the first fold of a fresh sheet runs edge to edge, that
 the paper stays on screen through whole cycles, and that inking fold by fold
 gives the same pixels as inking everything at once.
 
+## uConsole
+
+Runs as is: copy the ARM build to `~/.local/bin/foldback` and the icon in
+`packaging/foldback.desktop` to `~/Desktop/`. Started from the icon or as
+`foldback` in a terminal, it fills the screen at 1280×720 and keeps its sheet
+in `~/.local/share/foldback`. Keys are the keyboard ones above; the built-in
+gamepad is ignored, because only NextUI's button numbering is mapped.
+
 ## Brick
 
 ```
@@ -95,10 +103,26 @@ gives the same pixels as inking everything at once.
 Builds for `aarch64-unknown-linux-gnu.2.17` (an old glibc baseline, so it runs
 whatever the firmware's glibc is), copies `foldback` and `launch.sh` to
 `/mnt/SDCARD/Tools/tg5040/Foldback.pak/`, and checks the copy by md5. It then
-shows up under Tools. Output goes to `Foldback.pak/log.txt`.
+shows up under Tools. Output goes to `Foldback.pak/log.txt`. The launcher sets
+`FOLDBACK_PAD=nextui`, which turns on NextUI's gamepad numbering.
 
-The render is software: about 6 ms a frame on an M-series Mac, with the mat
-split across four threads (the Brick has four cores). Not yet measured on the
-Brick. Motion is time-based, so a slower device drops frames rather than slowing
-the folds. Frames are capped at 30 fps, and while the diagram view is still
-nothing is redrawn, to save battery.
+## Performance
+
+The render is software, so the work is arranged so that only what moves is
+drawn:
+
+- The camera holds still while paper turns, and reframes only in the pauses.
+- The mat, and the paper that isn't moving, are drawn once per segment and
+  reused; a frame of a turning flap copies that and paints the flap.
+- Nothing is redrawn while the picture is still (the diagram hold, the folded
+  hold, the pauses): `Scene::redraw_key` says when a frame would change.
+- The mat and big pieces of paper are split across up to four cores by rows
+  (`FOLDBACK_THREADS` sets fewer).
+
+On the uConsole (Cortex-A72) at 1280×720: about 8 ms for a frame of a turning
+flap, 40 ms for a full redraw while the camera moves. Inking a fold costs about
+80 ms when it lands, and opening an evening-old sheet takes about 2 s.
+`foldback --bench 60` prints the breakdown. While running, the log gets a line
+a minute with frame times; `FOLDBACK_DEBUG=1` also logs inputs and segments.
+Motion is time-based, so a slower device drops frames rather than slowing the
+folds. Frames are capped at 30 fps.
