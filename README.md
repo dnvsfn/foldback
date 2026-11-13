@@ -48,6 +48,16 @@ the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
   is. The grid is drawn per pixel in perspective, so it stays sharp as the
   camera leans back, and fine lines fade before they would crowd.
 
+## Choosing folds
+
+It folds on its own. Press a direction (arrows, or the D-pad) and for the next
+30 seconds it offers you the fold: at the end of the pause before each fold,
+three candidate folds are drawn across the paper, the highlighted one in red
+pencil with its flap lifting and settling to show what would turn. Left/right
+choose, A confirms. Folds you choose are inked in red pencil instead of
+graphite, so the drawing records who folded what. Left alone for 8 seconds,
+it takes the highlighted fold itself, in graphite.
+
 ## Keys
 
 | Brick | Keyboard | |
@@ -56,7 +66,13 @@ the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
 | X | d | stay in the diagram view |
 | Start | p | pause |
 | hold Y 2 s | hold n 2 s | new sheet; the old drawing is kept as `data/sheets/sheet-NNN.png` |
+| D-pad | arrows | choose the next fold (see above) |
+| L1 / R1 | s / f | save the crease drawing / the frame |
 | B or Menu | Esc or q | quit (the sheet is saved) |
+
+On the uConsole, the built-in gamepad works in both of its modes (the switch
+on the back): in game mode A/B/X/Y/select/start as above, D-pad on the axes;
+in keyboard mode it types j/k/u/i, space and Return, which are mapped too.
 
 The sheet persists between runs in `data/sheet.txt`, written after every cycle.
 Starting a new sheet never deletes the old one: it is archived first.
