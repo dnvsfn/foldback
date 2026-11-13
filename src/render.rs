@@ -307,13 +307,8 @@ pub struct Renderer {
     /// the lamp does, and drawing the mat is mostly copying.
     mat_plain: Vec<u32>,
     mat_line: Vec<u32>,
-    base: Vec<u32>,
-    /// Base paper plus every crease old enough to have faded to the floor,
-    /// drawn once. Only recent creases are redrawn when a fold lands.
-    settled_front: Vec<u32>,
-    settled_back: Vec<u32>,
-    /// Creases born before this fold number are in the settled layer.
-    settled_upto: u32,
+    inker: Inker,
+    /// The paper's two sides as drawn on screen.
     pub front: Vec<u32>,
     pub back: Vec<u32>,
 }
@@ -347,13 +342,21 @@ impl Renderer {
             pool: vec![0.0; w * h],
             mat_plain: vec![0; w * h],
             mat_line: vec![0; w * h],
-            settled_front: base.clone(),
-            settled_back: base.clone(),
-            settled_upto: 0,
+            inker: Inker::new(base.clone()),
             front: base.clone(),
-            back: base.clone(),
-            base,
+            back: base,
         }
+    }
+
+    /// The plain paper, for starting a background inker.
+    pub fn paper(&self) -> Vec<u32> {
+        self.inker.base.clone()
+    }
+
+    /// Take finished textures from a background inker.
+    pub fn set_ink(&mut self, front: Vec<u32>, back: Vec<u32>) {
+        self.front = front;
+        self.back = back;
     }
 
     /// The lamp pool on screen; rebuilt only when the lamp moves.
@@ -462,28 +465,12 @@ impl Renderer {
         });
     }
 
-    /// Redraw the crease drawing on both sides of the paper. Ink darkness says
-    /// how recent a crease is (see `ink_alpha`). The back shows the ink through
-    /// the paper, faintly.
+    /// Ink here and now (headless checks and tests; the live app inks on a
+    /// thread with `spawn_inker`).
     pub fn ink(&mut self, creases: &[Crease], latest: u32) {
-        let settle_before = latest.saturating_sub(SETTLE_AGE);
-        if creases.is_empty() || settle_before < self.settled_upto {
-            // A new sheet (or an older one loaded): start the settled layer over.
-            self.settled_front.copy_from_slice(&self.base);
-            self.settled_back.copy_from_slice(&self.base);
-            self.settled_upto = 0;
-        }
-        for c in creases.iter().filter(|c| c.born >= self.settled_upto && c.born < settle_before) {
-            stroke(&mut self.settled_front, &mut self.settled_back, c, INK_FLOOR);
-        }
-        self.settled_upto = self.settled_upto.max(settle_before);
-        self.front.copy_from_slice(&self.settled_front);
-        self.back.copy_from_slice(&self.settled_back);
-        let mut recent: Vec<&Crease> = creases.iter().filter(|c| c.born >= settle_before).collect();
-        recent.sort_by_key(|c| c.born);
-        for c in recent {
-            stroke(&mut self.front, &mut self.back, c, ink_alpha(latest.saturating_sub(c.born)));
-        }
+        self.inker.ink(creases, latest);
+        std::mem::swap(&mut self.front, &mut self.inker.front);
+        std::mem::swap(&mut self.back, &mut self.inker.back);
     }
 
     /// Paint one facet with its texture, lit by the lamp.
@@ -596,6 +583,76 @@ impl Renderer {
             });
         }
     }
+}
+
+/// Draws the crease ink into the paper textures. Kept apart from the renderer
+/// so the live app can run it on its own thread: inking a fold takes long
+/// enough on the Brick to show as a stutter.
+pub struct Inker {
+    base: Vec<u32>,
+    /// Base paper plus every crease old enough to have faded to the floor,
+    /// drawn once. Only recent creases are redrawn when a fold lands.
+    settled_front: Vec<u32>,
+    settled_back: Vec<u32>,
+    /// Creases born before this fold number are in the settled layer.
+    settled_upto: u32,
+    pub front: Vec<u32>,
+    pub back: Vec<u32>,
+}
+
+impl Inker {
+    pub fn new(base: Vec<u32>) -> Inker {
+        Inker {
+            settled_front: base.clone(),
+            settled_back: base.clone(),
+            settled_upto: 0,
+            front: base.clone(),
+            back: base.clone(),
+            base,
+        }
+    }
+
+    /// Redraw the crease drawing on both sides of the paper. Ink darkness says
+    /// how recent a crease is (see `ink_alpha`). The back shows the ink through
+    /// the paper, faintly.
+    pub fn ink(&mut self, creases: &[Crease], latest: u32) {
+        let settle_before = latest.saturating_sub(SETTLE_AGE);
+        if creases.is_empty() || settle_before < self.settled_upto {
+            // A new sheet (or an older one loaded): start the settled layer over.
+            self.settled_front.copy_from_slice(&self.base);
+            self.settled_back.copy_from_slice(&self.base);
+            self.settled_upto = 0;
+        }
+        for c in creases.iter().filter(|c| c.born >= self.settled_upto && c.born < settle_before) {
+            stroke(&mut self.settled_front, &mut self.settled_back, c, INK_FLOOR);
+        }
+        self.settled_upto = self.settled_upto.max(settle_before);
+        self.front.copy_from_slice(&self.settled_front);
+        self.back.copy_from_slice(&self.settled_back);
+        let mut recent: Vec<&Crease> = creases.iter().filter(|c| c.born >= settle_before).collect();
+        recent.sort_by_key(|c| c.born);
+        for c in recent {
+            stroke(&mut self.front, &mut self.back, c, ink_alpha(latest.saturating_sub(c.born)));
+        }
+    }
+
+}
+
+/// A thread that inks in the background: send it (creases, latest fold),
+/// receive the two finished sides. Jobs queue; each answer is complete.
+pub fn spawn_inker(base: Vec<u32>) -> (std::sync::mpsc::Sender<(Vec<Crease>, u32)>, std::sync::mpsc::Receiver<(Vec<u32>, Vec<u32>)>) {
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<(Vec<Crease>, u32)>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut inker = Inker::new(base);
+        for (creases, latest) in job_rx {
+            inker.ink(&creases, latest);
+            if done_tx.send((inker.front.clone(), inker.back.clone())).is_err() {
+                break;
+            }
+        }
+    });
+    (job_tx, done_rx)
 }
 
 fn stroke(front: &mut [u32], back: &mut [u32], c: &Crease, alpha: f32) {
@@ -743,6 +800,21 @@ mod tests {
         let median = lum[lum.len() / 2];
         let lines = lum.iter().filter(|&&v| v > median + 0.08).count();
         assert!(lines > W * H / 40 && lines < W * H / 4, "grid share {lines} of {}", W * H);
+    }
+
+    #[test]
+    fn background_inker_matches_inking_in_place() {
+        use crate::geom::v2;
+        let creases: Vec<Crease> =
+            (0..80).map(|i| Crease { a: v2(0.0, i as f64 / 90.0), b: v2(1.0, 0.5), kind: Kind::Mountain, born: i }).collect();
+        let mut here = Renderer::new(W, H);
+        let (tx, rx) = spawn_inker(here.paper());
+        for n in [10usize, 40, 80] {
+            here.ink(&creases[..n], n as u32 - 1);
+            tx.send((creases[..n].to_vec(), n as u32 - 1)).unwrap();
+            let (front, back) = rx.recv().unwrap();
+            assert!(front == here.front && back == here.back, "background ink differs after {n} creases");
+        }
     }
 
     #[test]
