@@ -8,8 +8,8 @@
 use crate::geom::V2;
 use crate::paper::{Crease, Kind};
 
-pub const W: usize = 1024;
-pub const H: usize = 768;
+/// The Brick's screen; anything else is passed in (or read from SDL).
+pub const DEFAULT_SIZE: (usize, usize) = (1024, 768);
 pub const TEX: usize = 1024;
 
 pub type Rgb = [f32; 3];
@@ -87,12 +87,30 @@ pub struct Cam {
     pub cy: f64,
     /// World point the camera looks at (on the desk plane).
     pub target: [f64; 2],
+    /// The screen it draws to.
+    pub w: usize,
+    pub h: usize,
 }
 
 impl Cam {
-    pub fn framed(tilt: f64, yaw: f64, target: [f64; 2], zoom: f64) -> Cam {
+    /// At zoom 1 the sheet seen straight down fills 77% of the screen height.
+    pub fn framed(tilt: f64, yaw: f64, target: [f64; 2], zoom: f64, w: usize, h: usize) -> Cam {
         let dist = 3.2;
-        Cam { tilt, yaw, dist, focal: 590.0 * dist * zoom, cx: W as f64 * 0.5, cy: H as f64 * 0.5, target }
+        Cam { tilt, yaw, dist, focal: 0.768 * h as f64 * dist * zoom, cx: w as f64 * 0.5, cy: h as f64 * 0.5, target, w, h }
+    }
+    /// Same view, as bits, for telling whether anything moved. Adding 0.0
+    /// turns -0.0 into 0.0, so equal views always give equal keys.
+    pub fn key(&self) -> [u64; 7] {
+        let b = |v: f64| (v + 0.0).to_bits();
+        [
+            b(self.tilt),
+            b(self.yaw),
+            b(self.focal),
+            b(self.target[0]),
+            b(self.target[1]),
+            self.w as u64,
+            self.h as u64,
+        ]
     }
     pub fn pos(&self) -> [f64; 3] {
         [0.0, -self.dist * self.tilt.sin(), self.dist * self.tilt.cos()]
@@ -157,13 +175,44 @@ fn norm3(a: [f64; 3]) -> [f64; 3] {
     [a[0] / l, a[1] / l, a[2] / l]
 }
 
-/// Fill a convex screen polygon, calling `f(x, y)` for each covered pixel.
-fn fill_convex(pts: &[(f64, f64)], mut f: impl FnMut(usize, usize)) {
+/// Fill a convex polygon calling `f(y, first_x, last_x, row)` with that
+/// screen row, spread across threads by rows when the polygon is big enough
+/// for that to pay (starting threads costs more than a small piece does).
+fn par_spans(fb: &mut [u32], w: usize, h: usize, pts: &[(f64, f64)], f: impl Fn(usize, usize, usize, &mut [u32]) + Sync) {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    fill_spans(pts, w, h, |y, xa, xb| spans.push((y, xa, xb)));
+    let Some(&(y0, _, _)) = spans.first() else { return };
+    let y1 = spans.last().unwrap().0 + 1;
+    let area: usize = spans.iter().map(|s| s.2 - s.1 + 1).sum();
+    let threads = if area < 40_000 { 1 } else { threads() };
+    if threads == 1 {
+        for &(y, xa, xb) in &spans {
+            f(y, xa, xb, &mut fb[y * w..(y + 1) * w]);
+        }
+        return;
+    }
+    let rows = (y1 - y0).div_ceil(threads);
+    let (spans, f) = (&spans, &f);
+    std::thread::scope(|sc| {
+        for (bi, chunk) in fb[y0 * w..y1 * w].chunks_mut(rows * w).enumerate() {
+            sc.spawn(move || {
+                let ys = y0 + bi * rows;
+                let ye = ys + chunk.len() / w;
+                for &(y, xa, xb) in spans.iter().filter(|s| s.0 >= ys && s.0 < ye) {
+                    f(y, xa, xb, &mut chunk[(y - ys) * w..(y - ys + 1) * w]);
+                }
+            });
+        }
+    });
+}
+
+/// Fill a convex screen polygon one row at a time: `f(y, first_x, last_x)`.
+fn fill_spans(pts: &[(f64, f64)], w: usize, h: usize, mut f: impl FnMut(usize, usize, usize)) {
     if pts.len() < 3 {
         return;
     }
     let ymin = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min).max(0.0);
-    let ymax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).min(H as f64);
+    let ymax = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max).min(h as f64);
     let (y0, y1) = (ymin.floor() as i64, ymax.ceil() as i64);
     let n = pts.len();
     for y in y0..y1 {
@@ -181,9 +230,9 @@ fn fill_convex(pts: &[(f64, f64)], mut f: impl FnMut(usize, usize)) {
             continue;
         }
         let xa = (xl - 0.5).ceil().max(0.0) as i64;
-        let xb = ((xr - 0.5).floor() as i64).min(W as i64 - 1);
-        for x in xa..=xb {
-            f(x as usize, y as usize);
+        let xb = ((xr - 0.5).floor() as i64).min(w as i64 - 1);
+        if xa <= xb {
+            f(y as usize, xa as usize, xb as usize);
         }
     }
 }
@@ -250,7 +299,14 @@ pub struct Lamp {
 }
 
 pub struct Renderer {
+    pub w: usize,
+    pub h: usize,
     pool: Vec<f32>,
+    /// The mat's colour at each pixel, plain and under a grid line, lit by the
+    /// lamp. Lighting doesn't depend on the camera, so these change only when
+    /// the lamp does, and drawing the mat is mostly copying.
+    mat_plain: Vec<u32>,
+    mat_line: Vec<u32>,
     base: Vec<u32>,
     /// Base paper plus every crease old enough to have faded to the floor,
     /// drawn once. Only recent creases are redrawn when a fold lands.
@@ -275,7 +331,7 @@ pub fn ink_alpha(age: u32) -> f32 {
 }
 
 impl Renderer {
-    pub fn new() -> Renderer {
+    pub fn new(w: usize, h: usize) -> Renderer {
         let mut base = vec![0u32; TEX * TEX];
         for y in 0..TEX {
             for x in 0..TEX {
@@ -286,7 +342,11 @@ impl Renderer {
             }
         }
         Renderer {
-            pool: vec![0.0; W * H],
+            w,
+            h,
+            pool: vec![0.0; w * h],
+            mat_plain: vec![0; w * h],
+            mat_line: vec![0; w * h],
             settled_front: base.clone(),
             settled_back: base.clone(),
             settled_upto: 0,
@@ -299,12 +359,22 @@ impl Renderer {
     /// The lamp pool on screen; rebuilt only when the lamp moves.
     pub fn light(&mut self, lamp: &Lamp) {
         let (px, py) = lamp.pool;
-        let r2 = 430.0f64 * 430.0;
-        for y in 0..H {
-            for x in 0..W {
+        let (w, h) = (self.w, self.h);
+        let r2 = (0.56 * h as f64).powi(2);
+        for y in 0..h {
+            for x in 0..w {
                 let d2 = (x as f64 - px).powi(2) + ((y as f64 - py) * 1.25).powi(2);
-                self.pool[y * W + x] = (1.0 / (1.0 + d2 / r2)).powf(1.6) as f32;
+                self.pool[y * w + x] = (1.0 / (1.0 + d2 / r2)).powf(1.6) as f32;
             }
+        }
+        let up = ((lamp.dir[2] + 0.45) / 1.45) as f32;
+        let amb: Rgb = std::array::from_fn(|k| FILL[k] * 0.95);
+        let lit: Rgb = std::array::from_fn(|k| LAMP[k] * up * 1.05);
+        for (i, &pool) in self.pool.iter().enumerate() {
+            let p = 0.35 + 0.65 * pool;
+            let light: Rgb = std::array::from_fn(|k| amb[k] + lit[k] * p);
+            self.mat_plain[i] = pack(shoulder(std::array::from_fn(|k| MAT[k] * light[k])));
+            self.mat_line[i] = pack(shoulder(std::array::from_fn(|k| MAT_LINE[k] * light[k])));
         }
     }
 
@@ -325,68 +395,66 @@ impl Renderer {
             [cu[2], cv[2], c0[2]],
         ];
         let Some(i) = inv3(m) else { return };
-        let up = ((lamp.dir[2] + 0.45) / 1.45) as f32;
-        let amb: Rgb = std::array::from_fn(|k| FILL[k] * 0.95);
-        let lit: Rgb = std::array::from_fn(|k| LAMP[k] * up * 1.05);
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
-        let rows = H.div_ceil(threads);
-        let pool = &self.pool;
-        // Every 16 pixels, how many world units one pixel spans across each
-        // family of lines; it changes slowly, so per-pixel work stays cheap.
+        let _ = lamp; // lighting is baked into mat_plain/mat_line by `light`
+        let threads = threads();
+        let (sw, sh) = (self.w, self.h);
+        let rows = sh.div_ceil(threads);
+        let (plain, line) = (&self.mat_plain, &self.mat_line);
+        // Exact mat coordinates every BLOCK pixels, linear in between: over 16
+        // pixels the perspective error is a small fraction of a pixel.
         const BLOCK: usize = 16;
         let (inv_minor, inv_major) = (1.0 / GRID_MINOR, 1.0 / GRID_MAJOR);
+        // Mat coordinates (and the homogeneous w) at the centre of pixel (x, y).
+        let at = move |x: f64, y: f64| -> Option<(f64, f64, f64)> {
+            let w = i[2][0] * x + i[2][1] * y + i[2][2];
+            (w > 1e-9).then(|| ((i[0][0] * x + i[0][1] * y + i[0][2]) / w, (i[1][0] * x + i[1][1] * y + i[1][2]) / w, w))
+        };
         std::thread::scope(|sc| {
-            for (chunk_i, chunk) in fb.chunks_mut(rows * W).enumerate() {
+            for (chunk_i, chunk) in fb.chunks_mut(rows * sw).enumerate() {
                 sc.spawn(move || {
-                    for (r, row) in chunk.chunks_mut(W).enumerate() {
+                    for (r, row) in chunk.chunks_mut(sw).enumerate() {
                         let y = chunk_i * rows + r;
                         let yf = y as f64 + 0.5;
-                        // Homogeneous coordinates are linear along the row: step them.
-                        let (mut nx, mut ny, mut w) = (
-                            i[0][0] * 0.5 + i[0][1] * yf + i[0][2],
-                            i[1][0] * 0.5 + i[1][1] * yf + i[1][2],
-                            i[2][0] * 0.5 + i[2][1] * yf + i[2][2],
-                        );
-                        let (mut kx_minor, mut ky_minor, mut kx_major, mut ky_major, mut fade_minor, mut fade_major) =
-                            (0.0, 0.0, 0.0, 0.0, 0.0f32, 0.0f32);
-                        let prow = &pool[y * W..(y + 1) * W];
-                        for (x, px) in row.iter_mut().enumerate() {
-                            let p = 0.35 + 0.65 * prow[x];
-                            let lit_p: Rgb = [amb[0] + lit[0] * p, amb[1] + lit[1] * p, amb[2] + lit[2] * p];
-                            let mut t = 0.0f32;
-                            if w > 1e-9 {
-                                let iw = 1.0 / w;
-                                let (gx, gy) = (nx * iw, ny * iw);
-                                if x % BLOCK == 0 {
-                                    let fx = ((i[0][0] - gx * i[2][0]) * iw).hypot((i[0][1] - gx * i[2][1]) * iw).max(1e-9);
-                                    let fy = ((i[1][0] - gy * i[2][0]) * iw).hypot((i[1][1] - gy * i[2][1]) * iw).max(1e-9);
-                                    // Pixels per grid cell, per axis and per spacing.
-                                    kx_minor = GRID_MINOR / fx;
-                                    ky_minor = GRID_MINOR / fy;
-                                    kx_major = GRID_MAJOR / fx;
-                                    ky_major = GRID_MAJOR / fy;
-                                    let worst = fx.max(fy);
-                                    fade_minor = ((GRID_MINOR / worst - 5.0) / 7.0).clamp(0.0, 1.0) as f32 * 0.30;
-                                    fade_major = ((GRID_MAJOR / worst - 4.0) / 6.0).clamp(0.0, 1.0) as f32 * 0.55;
-                                }
-                                let (ux, uy) = (gx + GRID_OFFSET[0], gy + GRID_OFFSET[1]);
-                                if fade_minor > 0.0 {
-                                    let c = cov(ux * inv_minor, kx_minor, 0.5).max(cov(uy * inv_minor, ky_minor, 0.5));
-                                    t = c * fade_minor;
-                                }
-                                if fade_major > 0.0 {
-                                    let c = cov(ux * inv_major, kx_major, 0.65).max(cov(uy * inv_major, ky_major, 0.65));
-                                    t = t.max(c * fade_major);
+                        let (prow, lrow) = (&plain[y * sw..(y + 1) * sw], &line[y * sw..(y + 1) * sw]);
+                        row.copy_from_slice(prow);
+                        let mut x0 = 0;
+                        while x0 < sw {
+                            let x1 = (x0 + BLOCK).min(sw);
+                            let (Some((gx0, gy0, w0)), Some((gx1, gy1, _))) =
+                                (at(x0 as f64 + 0.5, yf), at(x1 as f64 + 0.5, yf))
+                            else {
+                                x0 = x1;
+                                continue;
+                            };
+                            // World units per pixel across each family of lines.
+                            let iw = 1.0 / w0;
+                            let fx = ((i[0][0] - gx0 * i[2][0]) * iw).hypot((i[0][1] - gx0 * i[2][1]) * iw).max(1e-9);
+                            let fy = ((i[1][0] - gy0 * i[2][0]) * iw).hypot((i[1][1] - gy0 * i[2][1]) * iw).max(1e-9);
+                            let worst = fx.max(fy);
+                            let fade_minor = ((GRID_MINOR / worst - 5.0) / 7.0).clamp(0.0, 1.0) as f32 * 0.30;
+                            let fade_major = ((GRID_MAJOR / worst - 4.0) / 6.0).clamp(0.0, 1.0) as f32 * 0.55;
+                            if fade_minor > 0.0 || fade_major > 0.0 {
+                                let (kxn, kyn, kxj, kyj) =
+                                    (GRID_MINOR / fx, GRID_MINOR / fy, GRID_MAJOR / fx, GRID_MAJOR / fy);
+                                let step = 1.0 / (x1 - x0) as f64;
+                                let (dx, dy) = ((gx1 - gx0) * step, (gy1 - gy0) * step);
+                                let (mut ux, mut uy) = (gx0 + GRID_OFFSET[0], gy0 + GRID_OFFSET[1]);
+                                for x in x0..x1 {
+                                    let mut t = 0.0f32;
+                                    if fade_minor > 0.0 {
+                                        t = cov(ux * inv_minor, kxn, 0.5).max(cov(uy * inv_minor, kyn, 0.5)) * fade_minor;
+                                    }
+                                    if fade_major > 0.0 {
+                                        t = t.max(cov(ux * inv_major, kxj, 0.65).max(cov(uy * inv_major, kyj, 0.65)) * fade_major);
+                                    }
+                                    if t > 0.004 {
+                                        row[x] = mix(prow[x], lrow[x], t);
+                                    }
+                                    ux += dx;
+                                    uy += dy;
                                 }
                             }
-                            *px = pack(shoulder([
-                                (MAT[0] + (MAT_LINE[0] - MAT[0]) * t) * lit_p[0],
-                                (MAT[1] + (MAT_LINE[1] - MAT[1]) * t) * lit_p[1],
-                                (MAT[2] + (MAT_LINE[2] - MAT[2]) * t) * lit_p[2],
-                            ]));
-                            nx += i[0][0];
-                            ny += i[1][0];
-                            w += i[2][0];
+                            x0 = x1;
                         }
                     }
                 });
@@ -450,17 +518,42 @@ impl Renderer {
         ];
         let Some(inv) = inv3(m) else { return };
         let ts = TEX as f64;
+        let (sw, sh) = (self.w, self.h);
         let pool = &self.pool;
-        fill_convex(&scr, |x, y| {
-            let (xf, yf) = (x as f64 + 0.5, y as f64 + 0.5);
-            let w = inv[2][0] * xf + inv[2][1] * yf + inv[2][2];
-            let u = (inv[0][0] * xf + inv[0][1] * yf + inv[0][2]) / w;
-            let v = (inv[1][0] * xf + inv[1][1] * yf + inv[1][2]) / w;
-            let tx = ((u * ts) as isize).clamp(0, TEX as isize - 1) as usize;
-            let ty = (((1.0 - v) * ts) as isize).clamp(0, TEX as isize - 1) as usize;
-            let t = unpack(tex[ty * TEX + tx]);
-            let p = 0.35 + 0.65 * pool[y * W + x];
-            fb[y * W + x] = pack(shoulder(std::array::from_fn(|i| t[i] * (amb[i] + lit[i] * p))));
+        // Paper (u, v) at the centre of pixel (x, y), in texels.
+        let at = |x: f64, y: f64| -> (f64, f64) {
+            let w = inv[2][0] * x + inv[2][1] * y + inv[2][2];
+            ((inv[0][0] * x + inv[0][1] * y + inv[0][2]) / w * ts, (1.0 - (inv[1][0] * x + inv[1][1] * y + inv[1][2]) / w) * ts)
+        };
+        let max = (TEX - 1) as f64;
+        // Exact texel positions every 16 pixels, linear in between (as in `mat`).
+        const BLOCK: usize = 16;
+        par_spans(fb, sw, sh, &scr, |y, xa, xb, row| {
+            let yf = y as f64 + 0.5;
+            let prow = &pool[y * sw..(y + 1) * sw];
+            let mut x0 = xa;
+            while x0 <= xb {
+                let x1 = (x0 + BLOCK).min(xb + 1);
+                let (u0, v0) = at(x0 as f64 + 0.5, yf);
+                let (u1, v1) = at(x1 as f64 + 0.5, yf);
+                let k = 1.0 / (x1 - x0) as f64;
+                let (du, dv) = ((u1 - u0) * k, (v1 - v0) * k);
+                let (mut u, mut v) = (u0, v0);
+                for x in x0..x1 {
+                    let tx = u.clamp(0.0, max) as usize;
+                    let ty = v.clamp(0.0, max) as usize;
+                    let t = unpack(tex[ty * TEX + tx]);
+                    let p = 0.35 + 0.65 * prow[x];
+                    row[x] = pack(shoulder([
+                        t[0] * (amb[0] + lit[0] * p),
+                        t[1] * (amb[1] + lit[1] * p),
+                        t[2] * (amb[2] + lit[2] * p),
+                    ]));
+                    u += du;
+                    v += dv;
+                }
+                x0 = x1;
+            }
         });
     }
 
@@ -479,9 +572,13 @@ impl Renderer {
             let Some(scr) = scr else { continue };
             let hull = hull2(&scr);
             let k = 1.0 - strength / 3.0;
-            fill_convex(&hull, |x, y| {
-                let p = unpack(fb[y * W + x]);
-                fb[y * W + x] = pack([p[0] * k, p[1] * k, p[2] * k]);
+            // Multiply each channel by k in integers: k256 / 256.
+            let k256 = (k * 256.0) as u32;
+            par_spans(fb, self.w, self.h, &hull, |_, xa, xb, row| {
+                for p in &mut row[xa..=xb] {
+                    let c = *p;
+                    *p = ((((c >> 16) & 255) * k256 >> 8) << 16) | ((((c >> 8) & 255) * k256 >> 8) << 8) | ((c & 255) * k256 >> 8);
+                }
             });
         }
     }
@@ -491,10 +588,11 @@ impl Renderer {
         let scr: Option<Vec<(f64, f64)>> = f.poly.iter().map(|&p| cam.project(f.at(p))).collect();
         let Some(scr) = scr else { return };
         for i in 0..scr.len() {
-            aa_line(scr[i], scr[(i + 1) % scr.len()], 1.1, W, H, |x, y, cov, _| {
-                let p = unpack(fb[y * W + x]);
+            let sw = self.w;
+            aa_line(scr[i], scr[(i + 1) % scr.len()], 1.1, sw, self.h, |x, y, cov, _| {
+                let p = unpack(fb[y * sw + x]);
                 let t = cov * alpha;
-                fb[y * W + x] = pack(std::array::from_fn(|j| p[j] * (1.0 - t) + EDGE[j] * p[j].max(0.2) * t));
+                fb[y * sw + x] = pack(std::array::from_fn(|j| p[j] * (1.0 - t) + EDGE[j] * p[j].max(0.2) * t));
             });
         }
     }
@@ -514,6 +612,24 @@ fn stroke(front: &mut [u32], back: &mut [u32], c: &Crease, alpha: f32) {
             }
         });
     }
+}
+
+/// Blend two packed colours: a + (b - a) * t, in integers.
+#[inline]
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let k = (t.clamp(0.0, 1.0) * 256.0) as u32;
+    let ch = |s: u32| (((a >> s) & 255) * (256 - k) + ((b >> s) & 255) * k) >> 8;
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Threads for the mat: one per core up to four, or FOLDBACK_THREADS (to
+/// leave cores free on a machine doing other work).
+fn threads() -> usize {
+    std::env::var("FOLDBACK_THREADS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+        .clamp(1, 4)
 }
 
 /// Coverage of the nearest grid line, given the coordinate in grid cells `t`,
@@ -552,21 +668,23 @@ fn inv3(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const W: usize = DEFAULT_SIZE.0;
+    const H: usize = DEFAULT_SIZE.1;
 
     #[test]
     fn top_down_camera_centres_the_sheet() {
-        let cam = Cam::framed(0.0, 0.0, [0.0, 0.0], 1.0);
+        let cam = Cam::framed(0.0, 0.0, [0.0, 0.0], 1.0, W, H);
         let (x, y) = cam.project([0.0, 0.0, 0.0]).unwrap();
         assert!((x - W as f64 / 2.0).abs() < 1e-9 && (y - H as f64 / 2.0).abs() < 1e-9);
         let (_, top) = cam.project([0.0, 0.5, 0.0]).unwrap();
         let (_, bot) = cam.project([0.0, -0.5, 0.0]).unwrap();
         assert!(top < bot, "paper +y is up the screen");
-        assert!((bot - top - 590.0).abs() < 1.0, "the sheet is 590 px tall in the diagram view");
+        assert!((bot - top - 0.768 * H as f64).abs() < 1.0, "the sheet is 77% of the height in the diagram view");
     }
 
     #[test]
     fn framed_camera_eye_and_target() {
-        let cam = Cam::framed(0.5, -0.3, [0.2, -0.1], 1.4);
+        let cam = Cam::framed(0.5, -0.3, [0.2, -0.1], 1.4, W, H);
         let e = cam.to_cam(cam.world_eye());
         assert!(e.iter().all(|v| v.abs() < 1e-9), "eye maps to the camera origin: {e:?}");
         let (x, y) = cam.project([0.2, -0.1, 0.0]).unwrap();
@@ -575,7 +693,7 @@ mod tests {
 
     #[test]
     fn tilt_makes_the_far_edge_smaller() {
-        let cam = Cam::framed(0.6, 0.0, [0.0, 0.0], 1.0);
+        let cam = Cam::framed(0.6, 0.0, [0.0, 0.0], 1.0, W, H);
         let w = |y: f64| cam.project([0.5, y, 0.0]).unwrap().0 - cam.project([-0.5, y, 0.0]).unwrap().0;
         assert!(w(0.5) < w(-0.5));
     }
@@ -586,11 +704,11 @@ mod tests {
         let mk = |born: u32, y: f64| Crease { a: v2(0.0, y), b: v2(1.0, y + 0.1), kind: Kind::Valley, born };
         let creases: Vec<Crease> = (0..120).map(|i| mk(i, (i as f64 * 0.37) % 0.85)).collect();
         // Ink fold by fold (as the app does), then once from scratch: same result.
-        let mut a = Renderer::new();
+        let mut a = Renderer::new(W, H);
         for n in 1..=creases.len() {
             a.ink(&creases[..n], n as u32 - 1);
         }
-        let mut b = Renderer::new();
+        let mut b = Renderer::new(W, H);
         b.ink(&creases, creases.len() as u32 - 1);
         let diff = a.front.iter().zip(&b.front).filter(|(x, y)| x != y).count();
         assert!(diff == 0, "{diff} texels differ between incremental and full inking");
@@ -609,11 +727,11 @@ mod tests {
 
     #[test]
     fn mat_is_grey_with_a_lighter_grid() {
-        let mut r = Renderer::new();
+        let mut r = Renderer::new(W, H);
         let lamp = Lamp { dir: [0.0, 0.0, 1.0], pool: (W as f64 / 2.0, H as f64 / 2.0) };
         r.light(&lamp);
         let mut fb = vec![0u32; W * H];
-        r.mat(&mut fb, &Cam::framed(0.0, 0.0, [0.0, 0.0], 1.0), &lamp);
+        r.mat(&mut fb, &Cam::framed(0.0, 0.0, [0.0, 0.0], 1.0, W, H), &lamp);
         let px: Vec<Rgb> = fb.iter().map(|&p| unpack(p)).collect();
         // Grey, lit by a slightly warm lamp: blue stays within 15% of red
         // everywhere (the old brown desk was at 59%).
