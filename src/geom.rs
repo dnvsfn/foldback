@@ -237,6 +237,55 @@ pub fn chord(poly: &[V2], l: &Line) -> Option<(V2, V2)> {
     (a.dist(b) > 1e-6).then_some((a, b))
 }
 
+/// The stretches of `l` that lie on any of `polys`, which may overlap or
+/// leave notches between them: the line is cut wherever it meets an edge and
+/// each piece is kept if its middle is covered, neighbours merged.
+pub fn spans(polys: &[Vec<V2>], l: &Line) -> Vec<(V2, V2)> {
+    let mut ts: Vec<f64> = Vec::new();
+    for poly in polys {
+        let n = poly.len();
+        for i in 0..n {
+            if let Some(x) = l.hit_segment(poly[i], poly[(i + 1) % n]) {
+                ts.push((x - l.p).dot(l.d));
+            }
+        }
+    }
+    ts.sort_by(f64::total_cmp);
+    ts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    let at = |t: f64| l.p + l.d * t;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for w in ts.windows(2) {
+        let mid = at(0.5 * (w[0] + w[1]));
+        if !polys.iter().any(|p| inside(p, mid, 1e-9)) {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if (last.1 - w[0]).abs() < 1e-7 => last.1 = w[1],
+            _ => out.push((w[0], w[1])),
+        }
+    }
+    out.into_iter().filter(|(a, b)| b - a > 1e-6).map(|(a, b)| (at(a), at(b))).collect()
+}
+
+/// Whether `p` lies in the polygon or within `eps` of its edge (even-odd rule,
+/// so it holds for any simple polygon, convex or not).
+pub fn inside(poly: &[V2], p: V2, eps: f64) -> bool {
+    let n = poly.len();
+    let mut odd = false;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[(i + 1) % n]);
+        let ab = b - a;
+        let t = ((p - a).dot(ab) / ab.dot(ab).max(1e-18)).clamp(0.0, 1.0);
+        if (a + ab * t).dist(p) <= eps {
+            return true;
+        }
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * ab.x {
+            odd = !odd;
+        }
+    }
+    odd
+}
+
 /// Convex hull, counter-clockwise (monotone chain).
 pub fn hull(pts: &[V2]) -> Vec<V2> {
     let mut p: Vec<V2> = pts.to_vec();

@@ -436,22 +436,33 @@ impl Scene {
             let breathe = 0.5 - 0.5 * (self.clock * 2.4).cos();
             let c = step_content(&ch.options[ch.sel], PI * 0.16 * breathe);
             let top = c.fixed.iter().map(|f| f.origin[2]).fold(0.0, f64::max) + THICK;
-            let hull = paper::silhouette(&self.state(ch.k));
-            let guides = ch
-                .options
-                .iter()
-                .enumerate()
-                .filter_map(|(i, o)| {
-                    let (a, b) = crate::geom::chord(&hull, &o.fold.line)?;
+            let guides = self
+                .guide_spans()
+                .into_iter()
+                .filter_map(|(a, b, sel)| {
                     let a = cam.project([a.x - 0.5, a.y - 0.5, top])?;
                     let b = cam.project([b.x - 0.5, b.y - 0.5, top])?;
-                    Some((a, b, i == ch.sel))
+                    Some((a, b, sel))
                 })
                 .collect();
             return View { cam, fixed: c.fixed, moving: c.moving, under: c.under, lift: c.lift, seg: self.i, variant: ch.sel + 1, guides };
         }
         let c = self.content(seg, theta);
         View { cam, fixed: c.fixed, moving: c.moving, under: c.under, lift: c.lift, seg: self.i, variant: 0, guides: Vec::new() }
+    }
+
+    /// While choosing: each option's fold line where it crosses the paper, in
+    /// sheet coordinates, flagged when it is the highlighted option.
+    fn guide_spans(&self) -> Vec<(V2, V2, bool)> {
+        let Some(ch) = &self.choosing else { return Vec::new() };
+        let shapes: Vec<Vec<V2>> = self.state(ch.k).iter().map(|l| l.shape()).collect();
+        let mut out = Vec::new();
+        for (i, o) in ch.options.iter().enumerate() {
+            for (a, b) in crate::geom::spans(&shapes, &o.fold.line) {
+                out.push((a, b, i == ch.sel));
+            }
+        }
+        out
     }
 
     /// The paper during a segment, with any moving flap turned `theta`.
@@ -865,6 +876,37 @@ mod tests {
         let k1 = s.redraw_key();
         s.advance(0.05);
         assert_ne!(s.redraw_key(), k1, "the preview keeps moving");
+    }
+
+    /// A guide line only crosses paper: every point along it lies on some layer
+    /// (a cut-off corner leaves a notch the line must not bridge).
+    #[test]
+    fn guide_lines_stay_on_the_paper() {
+        let mut checked = 0;
+        let mut seen_off = Vec::new();
+        for seed in 1..=12 {
+            let mut s = scene(seed);
+            for _ in 0..6 {
+                s.steer(Steer::Next);
+                if !until_choosing(&mut s) {
+                    break;
+                }
+                let shapes: Vec<Vec<V2>> = s.state(s.choosing.as_ref().unwrap().k).iter().map(|l| l.shape()).collect();
+                for (a, b, _) in s.guide_spans() {
+                    for j in 1..40 {
+                        let p = a + (b - a) * (j as f64 / 40.0);
+                        checked += 1;
+                        if !shapes.iter().any(|sh| crate::geom::inside(sh, p, 1e-6)) {
+                            seen_off.push((seed, p));
+                            break;
+                        }
+                    }
+                }
+                s.steer(Steer::Confirm);
+            }
+        }
+        assert!(checked > 500, "too few guide points checked ({checked})");
+        assert!(seen_off.is_empty(), "guide crosses empty mat: {:?}", &seen_off[..seen_off.len().min(5)]);
     }
 
     #[test]
