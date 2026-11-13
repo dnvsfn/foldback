@@ -214,6 +214,12 @@ fn main() {
         }
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
         println!("{ms:.2} ms/frame over {n} frames ({:.0} fps possible)", 1000.0 / ms);
+        let (cam, lamp) = (s.camera(), scene::lamp(s.clock));
+        let t1 = Instant::now();
+        for _ in 0..n {
+            e.r.mat(&mut e.fb, &cam, &lamp);
+        }
+        println!("  of which the mat: {:.2} ms", t1.elapsed().as_secs_f64() * 1000.0 / n as f64);
         return;
     }
 

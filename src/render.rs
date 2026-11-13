@@ -1,8 +1,8 @@
-//! Software renderer: a desk at night, one warm lamp, and the sheet.
+//! Software renderer: a grey cutting mat under one lamp, and the sheet.
 //!
-//! Colours come from the subject, not a palette: paper is off-white, the lamp is
-//! tungsten-warm, the shadow side takes the cool fill of the room, ink is
-//! graphite. The paper's crease drawing lives in a texture in paper coordinates,
+//! Colours come from the subject, not a palette: white paper, a grey mat with
+//! its printed grid, a lamp a little warmer than daylight, neutral fill in the
+//! shadows, graphite ink. The paper's crease drawing lives in a texture in paper coordinates,
 //! so it folds with the paper and is mapped onto every facet in perspective.
 
 use crate::geom::V2;
@@ -14,14 +14,30 @@ pub const TEX: usize = 1024;
 
 pub type Rgb = [f32; 3];
 
-const PAPER: Rgb = [0.93, 0.915, 0.875];
+const PAPER: Rgb = [0.975, 0.972, 0.962];
 const INK: Rgb = [0.17, 0.165, 0.19];
-const DESK: Rgb = [0.105, 0.078, 0.062];
-const LAMP: Rgb = [1.0, 0.80, 0.56];
-/// The room's fill: cool, but paper in shadow under a lamp still catches warm
-/// bounce off the desk, so it stays close to grey.
-const FILL: Rgb = [0.34, 0.33, 0.35];
-const EDGE: Rgb = [0.52, 0.49, 0.45];
+/// A grey self-healing cutting mat and its printed grid.
+const MAT: Rgb = [0.40, 0.41, 0.42];
+const MAT_LINE: Rgb = [0.80, 0.81, 0.82];
+/// Grid spacing in sheet widths: a 15 cm sheet on a 1 cm grid, heavier every 5.
+const GRID_MINOR: f64 = 1.0 / 15.0;
+const GRID_MAJOR: f64 = 5.0 / 15.0;
+/// Where the mat's grid sits under the sheet: not on its edges, as it would be by chance.
+const GRID_OFFSET: [f64; 2] = [0.031, 0.047];
+const LAMP: Rgb = [1.0, 0.95, 0.88];
+/// The room's fill: near neutral, so paper in shadow reads as grey paper.
+const FILL: Rgb = [0.36, 0.36, 0.37];
+const EDGE: Rgb = [0.56, 0.56, 0.56];
+
+/// Soft shoulder above 0.8 so the lamp's hot spot on white paper rolls off
+/// instead of clipping flat.
+#[inline]
+fn shoulder(c: Rgb) -> Rgb {
+    std::array::from_fn(|i| {
+        let v = c[i];
+        if v <= 0.8 { v } else { 0.8 + (v - 0.8) / (1.0 + (v - 0.8) / 0.2) }
+    })
+}
 
 #[inline]
 fn pack(c: Rgb) -> u32 {
@@ -234,7 +250,6 @@ pub struct Lamp {
 }
 
 pub struct Renderer {
-    pub desk: Vec<u32>,
     pool: Vec<f32>,
     base: Vec<u32>,
     /// Base paper plus every crease old enough to have faded to the floor,
@@ -266,12 +281,11 @@ impl Renderer {
             for x in 0..TEX {
                 // Fibre: soft low-frequency mottling plus fine grain.
                 let n = 0.6 * vnoise(x as f32 / 90.0, y as f32 / 90.0) + 0.4 * vnoise(x as f32 / 7.0, y as f32 / 3.5);
-                let k = 0.975 + 0.05 * n;
+                let k = 0.988 + 0.024 * n;
                 base[y * TEX + x] = pack([PAPER[0] * k, PAPER[1] * k, PAPER[2] * k]);
             }
         }
         Renderer {
-            desk: vec![0; W * H],
             pool: vec![0.0; W * H],
             settled_front: base.clone(),
             settled_back: base.clone(),
@@ -282,20 +296,102 @@ impl Renderer {
         }
     }
 
-    /// Desk and lamp pool; rebuilt only when the lamp moves.
+    /// The lamp pool on screen; rebuilt only when the lamp moves.
     pub fn light(&mut self, lamp: &Lamp) {
         let (px, py) = lamp.pool;
         let r2 = 430.0f64 * 430.0;
         for y in 0..H {
             for x in 0..W {
                 let d2 = (x as f64 - px).powi(2) + ((y as f64 - py) * 1.25).powi(2);
-                let pool = (1.0 / (1.0 + d2 / r2)).powf(1.6) as f32;
-                self.pool[y * W + x] = pool;
-                let grain = 0.94 + 0.08 * vnoise(x as f32 / 160.0, y as f32 / 14.0) + 0.04 * (hash(x as u32, y as u32) - 0.5);
-                let c: Rgb = std::array::from_fn(|i| DESK[i] * grain * (FILL[i] * 0.5 + LAMP[i] * pool * 1.15));
-                self.desk[y * W + x] = pack(c);
+                self.pool[y * W + x] = (1.0 / (1.0 + d2 / r2)).powf(1.6) as f32;
             }
         }
+    }
+
+    /// The cutting mat: the desk plane z = 0 in perspective, with its grid
+    /// drawn per pixel so lines stay one pixel sharp at any distance. Fine lines
+    /// fade out where they would crowd closer than a few pixels. Rows are split
+    /// across the cores (the Brick has four).
+    pub fn mat(&self, fb: &mut [u32], cam: &Cam, lamp: &Lamp) {
+        let c0 = cam.to_cam([0.0, 0.0, 0.0]);
+        let cx1 = cam.to_cam([1.0, 0.0, 0.0]);
+        let cy1 = cam.to_cam([0.0, 1.0, 0.0]);
+        let cu = [cx1[0] - c0[0], cx1[1] - c0[1], cx1[2] - c0[2]];
+        let cv = [cy1[0] - c0[0], cy1[1] - c0[1], cy1[2] - c0[2]];
+        let (fo, ccx, ccy) = (cam.focal, cam.cx, cam.cy);
+        let m = [
+            [fo * cu[0] + ccx * cu[2], fo * cv[0] + ccx * cv[2], fo * c0[0] + ccx * c0[2]],
+            [-fo * cu[1] + ccy * cu[2], -fo * cv[1] + ccy * cv[2], -fo * c0[1] + ccy * c0[2]],
+            [cu[2], cv[2], c0[2]],
+        ];
+        let Some(i) = inv3(m) else { return };
+        let up = ((lamp.dir[2] + 0.45) / 1.45) as f32;
+        let amb: Rgb = std::array::from_fn(|k| FILL[k] * 0.95);
+        let lit: Rgb = std::array::from_fn(|k| LAMP[k] * up * 1.05);
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 4);
+        let rows = H.div_ceil(threads);
+        let pool = &self.pool;
+        // Every 16 pixels, how many world units one pixel spans across each
+        // family of lines; it changes slowly, so per-pixel work stays cheap.
+        const BLOCK: usize = 16;
+        let (inv_minor, inv_major) = (1.0 / GRID_MINOR, 1.0 / GRID_MAJOR);
+        std::thread::scope(|sc| {
+            for (chunk_i, chunk) in fb.chunks_mut(rows * W).enumerate() {
+                sc.spawn(move || {
+                    for (r, row) in chunk.chunks_mut(W).enumerate() {
+                        let y = chunk_i * rows + r;
+                        let yf = y as f64 + 0.5;
+                        // Homogeneous coordinates are linear along the row: step them.
+                        let (mut nx, mut ny, mut w) = (
+                            i[0][0] * 0.5 + i[0][1] * yf + i[0][2],
+                            i[1][0] * 0.5 + i[1][1] * yf + i[1][2],
+                            i[2][0] * 0.5 + i[2][1] * yf + i[2][2],
+                        );
+                        let (mut kx_minor, mut ky_minor, mut kx_major, mut ky_major, mut fade_minor, mut fade_major) =
+                            (0.0, 0.0, 0.0, 0.0, 0.0f32, 0.0f32);
+                        let prow = &pool[y * W..(y + 1) * W];
+                        for (x, px) in row.iter_mut().enumerate() {
+                            let p = 0.35 + 0.65 * prow[x];
+                            let lit_p: Rgb = [amb[0] + lit[0] * p, amb[1] + lit[1] * p, amb[2] + lit[2] * p];
+                            let mut t = 0.0f32;
+                            if w > 1e-9 {
+                                let iw = 1.0 / w;
+                                let (gx, gy) = (nx * iw, ny * iw);
+                                if x % BLOCK == 0 {
+                                    let fx = ((i[0][0] - gx * i[2][0]) * iw).hypot((i[0][1] - gx * i[2][1]) * iw).max(1e-9);
+                                    let fy = ((i[1][0] - gy * i[2][0]) * iw).hypot((i[1][1] - gy * i[2][1]) * iw).max(1e-9);
+                                    // Pixels per grid cell, per axis and per spacing.
+                                    kx_minor = GRID_MINOR / fx;
+                                    ky_minor = GRID_MINOR / fy;
+                                    kx_major = GRID_MAJOR / fx;
+                                    ky_major = GRID_MAJOR / fy;
+                                    let worst = fx.max(fy);
+                                    fade_minor = ((GRID_MINOR / worst - 5.0) / 7.0).clamp(0.0, 1.0) as f32 * 0.30;
+                                    fade_major = ((GRID_MAJOR / worst - 4.0) / 6.0).clamp(0.0, 1.0) as f32 * 0.55;
+                                }
+                                let (ux, uy) = (gx + GRID_OFFSET[0], gy + GRID_OFFSET[1]);
+                                if fade_minor > 0.0 {
+                                    let c = cov(ux * inv_minor, kx_minor, 0.5).max(cov(uy * inv_minor, ky_minor, 0.5));
+                                    t = c * fade_minor;
+                                }
+                                if fade_major > 0.0 {
+                                    let c = cov(ux * inv_major, kx_major, 0.65).max(cov(uy * inv_major, ky_major, 0.65));
+                                    t = t.max(c * fade_major);
+                                }
+                            }
+                            *px = pack(shoulder([
+                                (MAT[0] + (MAT_LINE[0] - MAT[0]) * t) * lit_p[0],
+                                (MAT[1] + (MAT_LINE[1] - MAT[1]) * t) * lit_p[1],
+                                (MAT[2] + (MAT_LINE[2] - MAT[2]) * t) * lit_p[2],
+                            ]));
+                            nx += i[0][0];
+                            ny += i[1][0];
+                            w += i[2][0];
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /// Redraw the crease drawing on both sides of the paper. Ink darkness says
@@ -364,7 +460,7 @@ impl Renderer {
             let ty = (((1.0 - v) * ts) as isize).clamp(0, TEX as isize - 1) as usize;
             let t = unpack(tex[ty * TEX + tx]);
             let p = 0.35 + 0.65 * pool[y * W + x];
-            fb[y * W + x] = pack(std::array::from_fn(|i| t[i] * (amb[i] + lit[i] * p)));
+            fb[y * W + x] = pack(shoulder(std::array::from_fn(|i| t[i] * (amb[i] + lit[i] * p))));
         });
     }
 
@@ -418,6 +514,20 @@ fn stroke(front: &mut [u32], back: &mut [u32], c: &Crease, alpha: f32) {
             }
         });
     }
+}
+
+/// Coverage of the nearest grid line, given the coordinate in grid cells `t`,
+/// pixels per cell `k`, and the line's half-width in pixels.
+#[inline]
+fn cov(t: f64, k: f64, half: f64) -> f32 {
+    let d_px = (t - t.round()).abs() * k;
+    (half + 0.5 - d_px).clamp(0.0, 1.0) as f32
+}
+
+/// The same in world units: lines every `spacing`, `per_px` world units per pixel.
+#[cfg(test)]
+fn grid_cov(g: f64, spacing: f64, per_px: f64, half: f64) -> f32 {
+    cov(g / spacing, spacing / per_px, half)
 }
 
 fn hull2(p: &[(f64, f64)]) -> Vec<(f64, f64)> {
@@ -487,6 +597,34 @@ mod tests {
         assert!(ink_alpha(0) > ink_alpha(10) && ink_alpha(10) > ink_alpha(47));
         assert_eq!(ink_alpha(48), INK_FLOOR);
         assert!((ink_alpha(47) - INK_FLOOR) < 0.02, "no visible step at the settle age");
+    }
+
+    #[test]
+    fn grid_lines_are_sharp_and_sparse() {
+        // 0.01 world units per pixel: a line every 1/15 is about 6.7 px apart.
+        assert_eq!(grid_cov(0.0, GRID_MINOR, 0.01, 0.5), 1.0, "on the line");
+        assert_eq!(grid_cov(GRID_MINOR * 0.5, GRID_MINOR, 0.01, 0.5), 0.0, "between lines");
+        assert!(grid_cov(0.01, GRID_MINOR, 0.01, 0.5) < 0.5, "one pixel off is mostly mat");
+    }
+
+    #[test]
+    fn mat_is_grey_with_a_lighter_grid() {
+        let mut r = Renderer::new();
+        let lamp = Lamp { dir: [0.0, 0.0, 1.0], pool: (W as f64 / 2.0, H as f64 / 2.0) };
+        r.light(&lamp);
+        let mut fb = vec![0u32; W * H];
+        r.mat(&mut fb, &Cam::framed(0.0, 0.0, [0.0, 0.0], 1.0), &lamp);
+        let px: Vec<Rgb> = fb.iter().map(|&p| unpack(p)).collect();
+        // Grey, lit by a slightly warm lamp: blue stays within 15% of red
+        // everywhere (the old brown desk was at 59%).
+        let worst = px.iter().map(|c| c[2] / c[0].max(1e-3)).fold(f32::INFINITY, f32::min);
+        assert!(worst > 0.85, "the mat is tinted: blue/red down to {worst:.2}");
+        // A lighter grid: some pixels clearly above the median brightness.
+        let mut lum: Vec<f32> = px.iter().map(|c| c[1]).collect();
+        lum.sort_by(f32::total_cmp);
+        let median = lum[lum.len() / 2];
+        let lines = lum.iter().filter(|&&v| v > median + 0.08).count();
+        assert!(lines > W * H / 40 && lines < W * H / 4, "grid share {lines} of {}", W * H);
     }
 
     #[test]

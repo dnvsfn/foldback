@@ -42,7 +42,8 @@ pub struct Scene {
     /// X: stay in the diagram view.
     pub diagram_lock: bool,
     pub paused: bool,
-    /// Where the camera looks and how close: (x, y, zoom), eased toward the paper.
+    /// Object-view framing (x, y, zoom), eased toward the paper. The diagram
+    /// view is always exactly centred; `camera` blends the two by the tilt.
     frame: [f64; 3],
 }
 
@@ -124,14 +125,10 @@ impl Scene {
                 height = height.max(w[2].abs());
             }
         }
-        let m = self.cam_mix();
         // A flap standing up adds to what has to fit on screen.
         let extent = (hi[0] - lo[0]).max(hi[1] - lo[1] + height).max(0.05);
-        let want = [
-            m * (lo[0] + hi[0]) * 0.5,
-            m * (lo[1] + hi[1]) * 0.5,
-            1.0 + m * ((0.86 / extent).clamp(0.78, 2.1) - 1.0),
-        ];
+        // The object view's framing; `camera` blends it with the diagram's.
+        let want = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (0.86 / extent).clamp(0.78, 2.1)];
         let k = if self.clock <= dt { 1.0 } else { 1.0 - (-dt * 1.4).exp() };
         for i in 0..3 {
             self.frame[i] += (want[i] - self.frame[i]) * k;
@@ -179,7 +176,8 @@ impl Scene {
     pub fn camera(&self) -> Cam {
         let m = self.cam_mix();
         let sway = (self.clock / 23.0).sin() * 0.05 * m;
-        Cam::framed(0.66 * m, (-0.26 + sway) * m, [self.frame[0], self.frame[1]], self.frame[2])
+        let f = self.frame;
+        Cam::framed(0.66 * m, (-0.26 + sway) * m, [m * f[0], m * f[1]], 1.0 + m * (f[2] - 1.0))
     }
 
     /// True while nothing on screen changes (the diagram hold), so the caller
@@ -286,8 +284,8 @@ pub fn lamp(clock: f64) -> Lamp {
 }
 
 pub fn draw(r: &Renderer, fb: &mut [u32], v: &View, lamp: &Lamp) {
-    fb.copy_from_slice(&r.desk);
-    // The sheet's own soft shadow on the desk.
+    r.mat(fb, &v.cam, lamp);
+    // The sheet's own soft shadow on the mat.
     let mut pts: Vec<[f64; 3]> = Vec::new();
     for f in v.fixed.iter() {
         pts.extend(f.poly.iter().map(|&p| {
@@ -358,6 +356,25 @@ mod tests {
                 }
             }
             assert!(worst <= 0.0, "seed {seed}: paper left the screen by {worst:.0} px");
+        }
+    }
+
+    #[test]
+    fn diagram_view_is_exactly_centred_and_still() {
+        let mut s = Scene::new(Sheet::new(), 3);
+        // Run into the second cycle's diagram hold.
+        while !s.cycle_done {
+            s.advance(0.1);
+        }
+        s.advance(0.5);
+        let a = s.camera();
+        s.advance(2.0);
+        let b = s.camera();
+        s.ink_dirty = false; // the render loop does this after re-inking
+        assert!(s.still());
+        for c in [a, b] {
+            assert_eq!(c.target, [0.0, 0.0]);
+            assert!((c.focal - Cam::framed(0.0, 0.0, [0.0, 0.0], 1.0).focal).abs() < 1e-9);
         }
     }
 
