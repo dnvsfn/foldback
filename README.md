@@ -41,9 +41,12 @@ the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
 
 ![a sheet after an evening](docs/evening.png)
 
-- **Light from the subject.** Off-white paper, one tungsten lamp whose pool
-  drifts slowly over the evening, a dark desk, cool fill in the shadows. No
-  palette beyond what that scene is.
+- **Light from the subject.** White paper on a grey self-healing cutting mat,
+  its printed grid at 1 cm (for a 15 cm sheet) with heavier lines every 5. One
+  lamp, a little warmer than daylight, whose pool drifts slowly over the
+  evening; near-neutral fill in the shadows. No palette beyond what that scene
+  is. The grid is drawn per pixel in perspective, so it stays sharp as the
+  camera leans back, and fine lines fade before they would crowd.
 
 ## Keys
 
@@ -94,6 +97,8 @@ whatever the firmware's glibc is), copies `foldback` and `launch.sh` to
 `/mnt/SDCARD/Tools/tg5040/Foldback.pak/`, and checks the copy by md5. It then
 shows up under Tools. Output goes to `Foldback.pak/log.txt`.
 
-The render is software (about 3 ms a frame on an M-series Mac, so roughly 25 ms
-on the Brick's Cortex-A53); frames are capped at 30 fps, and while the diagram
-view is still nothing is redrawn, to save battery.
+The render is software: about 6 ms a frame on an M-series Mac, with the mat
+split across four threads (the Brick has four cores). Not yet measured on the
+Brick. Motion is time-based, so a slower device drops frames rather than slowing
+the folds. Frames are capped at 30 fps, and while the diagram view is still
+nothing is redrawn, to save battery.
