@@ -49,10 +49,42 @@ pub struct Scene {
     frames: Vec<[f64; 3]>,
     pub w: usize,
     pub h: usize,
+    /// A person is choosing the next fold among a few options.
+    choosing: Option<Choosing>,
+    /// Until this clock time, offer a choice before each fold (a direction
+    /// key or button sets it; with nobody there the sheet folds on its own).
+    engaged_until: f64,
+    /// The fold whose choice is already made, so it isn't offered twice.
+    chosen: Option<usize>,
+    /// Where the camera was when a choice changed the framing mid-pause.
+    cam_from: Option<[f64; 3]>,
+}
+
+struct Choosing {
+    k: usize,
+    options: Vec<Step>,
+    sel: usize,
+    /// Seconds since the last key: after CHOICE_SECS the highlighted fold is
+    /// taken anyway (and stays in graphite, since nobody chose it).
+    idle: f64,
+}
+
+/// Steering input while choosing a fold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Steer {
+    Prev,
+    Next,
+    Confirm,
 }
 
 /// Longest a pause spends moving the camera; the rest of it is still.
 const REFRAME_SECS: f64 = 1.4;
+/// How long a choice waits for a key before taking the highlighted fold.
+pub const CHOICE_SECS: f64 = 8.0;
+/// How long after the last key the sheet keeps offering choices.
+const ENGAGED_SECS: f64 = 30.0;
+/// How many folds to offer.
+const OPTIONS: usize = 3;
 
 /// What one moment of the cycle shows.
 struct Content {
@@ -105,6 +137,10 @@ impl Scene {
             frames: Vec::new(),
             w,
             h,
+            choosing: None,
+            engaged_until: f64::NEG_INFINITY,
+            chosen: None,
+            cam_from: None,
         };
         s.replan();
         s
@@ -113,6 +149,17 @@ impl Scene {
     fn replan(&mut self) {
         let first = self.sheet.folds;
         self.steps = paper::plan(&mut self.rng, first);
+        self.i = 0;
+        self.t = 0.0;
+        self.chosen = None;
+        self.cam_from = None;
+        self.build_plan();
+    }
+
+    /// The segment list and framings for the current steps. The part of the
+    /// plan up to any fold already planned is the same whatever comes after,
+    /// so this can be redone mid-cycle when a person picks a different fold.
+    fn build_plan(&mut self) {
         let n = self.steps.len();
         let mut p = vec![(Seg::Diagram, 12.0), (Seg::TiltIn, 3.5), (Seg::Rest(0), 1.2)];
         for k in 0..n {
@@ -125,8 +172,6 @@ impl Scene {
         }
         p.push((Seg::TiltOut, 3.0));
         self.plan = p;
-        self.i = 0;
-        self.t = 0.0;
         // Each segment's own framing; a fold's covers the whole turn.
         let own: Vec<[f64; 3]> = self
             .plan
@@ -181,7 +226,90 @@ impl Scene {
 
     /// The current segment, for logs: "Fold(2) 3/14".
     pub fn segment(&self) -> String {
-        format!("{:?} {}/{}", self.plan[self.i].0, self.i, self.plan.len())
+        let choosing = if self.is_choosing() { " choosing" } else { "" };
+        format!("{:?} {}/{}{choosing}", self.plan[self.i].0, self.i, self.plan.len())
+    }
+
+    /// A direction or confirm from a person. Returns false if there was
+    /// nothing to confirm (the caller treats A as "skip" then).
+    pub fn steer(&mut self, s: Steer) -> bool {
+        self.engaged_until = self.clock + ENGAGED_SECS;
+        if let Some(c) = self.choosing.as_mut() {
+            let n = c.options.len();
+            c.idle = 0.0;
+            match s {
+                Steer::Prev => c.sel = (c.sel + n - 1) % n,
+                Steer::Next => c.sel = (c.sel + 1) % n,
+                Steer::Confirm => self.confirm(true),
+            }
+            return true;
+        }
+        if s == Steer::Confirm {
+            return false;
+        }
+        // In the diagram hold, a direction means "let's fold": go now.
+        if self.plan[self.i].0 == Seg::Diagram {
+            self.t = self.plan[self.i].1;
+            self.step_time(0.0);
+        }
+        true
+    }
+
+    pub fn is_choosing(&self) -> bool {
+        self.choosing.is_some()
+    }
+
+    fn engaged(&self) -> bool {
+        self.clock < self.engaged_until
+    }
+
+    /// Take the highlighted fold. If it isn't the one already planned, the
+    /// rest of the cycle is planned again from the new shape.
+    fn confirm(&mut self, by_hand: bool) {
+        let Some(c) = self.choosing.take() else { return };
+        let k = c.k;
+        let mut step = c.options[c.sel].clone();
+        if by_hand {
+            for cr in step.creases.iter_mut() {
+                cr.by_hand = true;
+            }
+        }
+        let changed = c.sel != 0;
+        let before = self.object_frame();
+        self.steps[k] = step;
+        if changed {
+            let first = self.steps[0].creases.first().map(|c| c.born).unwrap_or(self.sheet.folds);
+            let want = self.steps.len();
+            self.steps.truncate(k + 1);
+            let mut layers = self.steps[k].after.clone();
+            for j in k + 1..want {
+                match paper::choose(&layers, &mut self.rng, first + j as u32) {
+                    Some(s) => {
+                        layers = s.after.clone();
+                        self.steps.push(s);
+                    }
+                    None => break,
+                }
+            }
+            self.build_plan();
+            // Ease from where the camera is to the new framing, then fold.
+            self.cam_from = Some(before);
+            self.t = 0.0;
+        }
+        self.chosen = Some(k);
+    }
+
+    /// The object-view framing the camera is at right now.
+    fn object_frame(&self) -> [f64; 3] {
+        let ease = self.reframe_secs();
+        if ease > 0.0 {
+            let a = self.cam_from.unwrap_or(self.frames[self.i - 1]);
+            let b = self.frames[self.i];
+            let k = smooth(self.t / ease);
+            std::array::from_fn(|j| a[j] + (b[j] - a[j]) * k)
+        } else {
+            self.frames[self.i]
+        }
     }
 
     /// A: jump to the end of whatever is happening now.
@@ -199,11 +327,37 @@ impl Scene {
         if self.paused {
             return;
         }
+        // While a person chooses, the timeline waits (the preview still moves).
+        if let Some(c) = self.choosing.as_mut() {
+            c.idle += dt;
+            if c.idle >= CHOICE_SECS {
+                self.confirm(false);
+            }
+            return;
+        }
         let lock = self.diagram_lock && matches!(self.plan[self.i].0, Seg::Diagram);
         if !lock {
             self.t += dt;
         }
         while self.t >= self.plan[self.i].1 {
+            // At the end of the pause before a fold, offer a choice if someone
+            // is there (and it hasn't been made already).
+            if let (Seg::Rest(k), Some(&(Seg::Fold(next), _))) = (self.plan[self.i].0, self.plan.get(self.i + 1)) {
+                if next == k && self.engaged() && self.chosen != Some(k) {
+                    self.t = self.plan[self.i].1;
+                    let born = self.steps[k].creases.first().map(|c| c.born).unwrap_or(self.sheet.folds);
+                    let mut options = vec![self.steps[k].clone()];
+                    let planned = self.steps[k].fold.line;
+                    for o in paper::options(&self.state(k), &mut self.rng, born, OPTIONS + 1) {
+                        let same = o.fold.line.d.cross(planned.d).abs() < 1e-6 && o.fold.line.side(planned.p).abs() < 1e-6;
+                        if !same && options.len() < OPTIONS {
+                            options.push(o);
+                        }
+                    }
+                    self.choosing = Some(Choosing { k, options, sel: 0, idle: 0.0 });
+                    return;
+                }
+            }
             self.t -= self.plan[self.i].1;
             if let Seg::Fold(k) = self.plan[self.i].0 {
                 // The fold has landed: its creases now exist on the paper.
@@ -212,6 +366,7 @@ impl Scene {
                 self.ink_dirty = true;
             }
             self.i += 1;
+            self.cam_from = None;
             if self.i == self.plan.len() {
                 self.sheet.cycles += 1;
                 self.cycle_done = true;
@@ -235,7 +390,7 @@ impl Scene {
     /// Seconds the current pause spends reframing (0 if it needn't move).
     fn reframe_secs(&self) -> f64 {
         match self.plan[self.i].0 {
-            Seg::Rest(_) if self.i > 0 && self.frames[self.i - 1] != self.frames[self.i] => {
+            Seg::Rest(_) if self.i > 0 && self.cam_from.unwrap_or(self.frames[self.i - 1]) != self.frames[self.i] => {
                 self.plan[self.i].1.min(REFRAME_SECS)
             }
             _ => 0.0,
@@ -244,14 +399,7 @@ impl Scene {
 
     pub fn camera(&self) -> Cam {
         let m = self.cam_mix();
-        let ease = self.reframe_secs();
-        let f = if ease > 0.0 {
-            let (a, b) = (self.frames[self.i - 1], self.frames[self.i]);
-            let k = smooth(self.t / ease);
-            std::array::from_fn(|j| a[j] + (b[j] - a[j]) * k)
-        } else {
-            self.frames[self.i]
-        };
+        let f = self.object_frame();
         Cam::framed(0.66 * m, -0.26 * m, [m * f[0], m * f[1]], 1.0 + m * (f[2] - 1.0), self.w, self.h)
     }
 
@@ -260,6 +408,10 @@ impl Scene {
     /// caller can skip the redraw (and the battery stays cool through holds).
     pub fn redraw_key(&self) -> (usize, u64) {
         let seg = self.plan[self.i].0;
+        if self.choosing.is_some() {
+            // The preview breathes: every frame differs.
+            return (self.i, (self.clock * 1e4) as u64 + 1);
+        }
         let moving = matches!(seg, Seg::Fold(_) | Seg::Unfold(_) | Seg::TiltIn | Seg::TiltOut)
             || self.t < self.reframe_secs();
         (self.i, if moving { (self.t * 1e4) as u64 + 1 } else { 0 })
@@ -277,20 +429,48 @@ impl Scene {
             Seg::Unfold(_) => PI * (1.0 - smooth(x)),
             _ => 0.0,
         };
+        let cam = self.camera();
+        if let Some(ch) = &self.choosing {
+            // Preview: the highlighted fold's flap lifts a little and settles,
+            // and every option's line is drawn across the paper.
+            let breathe = 0.5 - 0.5 * (self.clock * 2.4).cos();
+            let c = step_content(&ch.options[ch.sel], PI * 0.16 * breathe);
+            let top = c.fixed.iter().map(|f| f.origin[2]).fold(0.0, f64::max) + THICK;
+            let hull = paper::silhouette(&self.state(ch.k));
+            let guides = ch
+                .options
+                .iter()
+                .enumerate()
+                .filter_map(|(i, o)| {
+                    let (a, b) = crate::geom::chord(&hull, &o.fold.line)?;
+                    let a = cam.project([a.x - 0.5, a.y - 0.5, top])?;
+                    let b = cam.project([b.x - 0.5, b.y - 0.5, top])?;
+                    Some((a, b, i == ch.sel))
+                })
+                .collect();
+            return View { cam, fixed: c.fixed, moving: c.moving, under: c.under, lift: c.lift, seg: self.i, variant: ch.sel + 1, guides };
+        }
         let c = self.content(seg, theta);
-        View { cam: self.camera(), fixed: c.fixed, moving: c.moving, under: c.under, lift: c.lift, seg: self.i }
+        View { cam, fixed: c.fixed, moving: c.moving, under: c.under, lift: c.lift, seg: self.i, variant: 0, guides: Vec::new() }
     }
 
     /// The paper during a segment, with any moving flap turned `theta`.
     fn content(&self, seg: Seg, theta: f64) -> Content {
-        let (fixed, moving, valley, line) = match seg {
-            Seg::Fold(k) | Seg::Unfold(k) => {
-                let st = &self.steps[k];
-                (st.fixed.clone(), st.moving.clone(), st.fold.valley, Some(st.fold.line))
-            }
-            Seg::Rest(k) => (self.state(k), Vec::new(), true, None),
-            Seg::Diagram | Seg::TiltIn | Seg::TiltOut => (paper::flat(), Vec::new(), true, None),
-        };
+        match seg {
+            Seg::Fold(k) | Seg::Unfold(k) => step_content(&self.steps[k], theta),
+            Seg::Rest(k) => layers_content(self.state(k), Vec::new(), true, None, 0.0),
+            Seg::Diagram | Seg::TiltIn | Seg::TiltOut => layers_content(paper::flat(), Vec::new(), true, None, 0.0),
+        }
+    }
+}
+
+/// A step's paper with its flap turned `theta`.
+fn step_content(st: &Step, theta: f64) -> Content {
+    layers_content(st.fixed.clone(), st.moving.clone(), st.fold.valley, Some(st.fold.line), theta)
+}
+
+fn layers_content(fixed: Vec<Layer>, moving: Vec<Layer>, valley: bool, line: Option<crate::geom::Line>, theta: f64) -> Content {
+    {
         let top = fixed.iter().map(|l| l.z).max().unwrap_or(0);
         let bottom = fixed.iter().map(|l| l.z).min().unwrap_or(0);
         let mut mv: Vec<(i32, Facet)> = moving
@@ -358,6 +538,11 @@ pub struct View {
     /// Which segment of the plan: the paper that isn't moving is the same
     /// throughout one, so it can be drawn once and reused.
     pub seg: usize,
+    /// Which option is previewed while choosing (0 otherwise): the paper
+    /// that isn't moving differs between options.
+    pub variant: usize,
+    /// Candidate fold lines on screen while choosing: (from, to, selected).
+    pub guides: Vec<((f64, f64), (f64, f64), bool)>,
 }
 
 /// The lamp for a given time: it drifts slowly over minutes, so the light on
@@ -378,7 +563,7 @@ pub struct Layers {
     mat: Vec<u32>,
     mat_key: Option<([u64; 7], u64)>,
     base: Vec<u32>,
-    base_key: Option<([u64; 7], u64, usize, u64)>,
+    base_key: Option<([u64; 7], u64, usize, usize, u64)>,
 }
 
 impl Layers {
@@ -401,7 +586,7 @@ pub fn draw(r: &Renderer, layers: &mut Layers, fb: &mut [u32], v: &View, lamp: &
             r.outline(fb, f, &v.cam, 0.55);
         }
     };
-    let bk = (ck, lamp_gen, v.seg, ink_gen);
+    let bk = (ck, lamp_gen, v.seg, v.variant, ink_gen);
     if layers.base_key != Some(bk) {
         layers.base.copy_from_slice(&layers.mat);
         // The sheet's own soft shadow on the mat.
@@ -430,6 +615,10 @@ pub fn draw(r: &Renderer, layers: &mut Layers, fb: &mut [u32], v: &View, lamp: &
             r.shadow(fb, &pts, z0, &v.cam, lamp, (0.45 * v.lift.max(0.15)) as f32);
         }
         paint(fb, &v.moving, 1.0);
+    }
+    // While choosing: the other options faint, the highlighted one on top.
+    for &(a, b, sel) in v.guides.iter().filter(|g| !g.2).chain(v.guides.iter().filter(|g| g.2)) {
+        r.guide(fb, a, b, sel);
     }
 }
 
@@ -581,6 +770,101 @@ mod tests {
             compared += 1;
         }
         assert!(compared > 100);
+    }
+
+    /// Run until a choice is offered (or give up).
+    fn until_choosing(s: &mut Scene) -> bool {
+        for _ in 0..2000 {
+            if s.is_choosing() {
+                return true;
+            }
+            s.advance(0.05);
+        }
+        false
+    }
+
+    #[test]
+    fn nobody_there_means_no_choices() {
+        let mut s = scene(4);
+        while !s.cycle_done {
+            s.advance(0.05);
+            assert!(!s.is_choosing());
+        }
+        assert!(s.sheet.creases.iter().all(|c| !c.by_hand));
+    }
+
+    #[test]
+    fn a_direction_offers_choices_and_a_confirmed_fold_is_by_hand() {
+        for seed in [3u64, 8, 21, 50] {
+            let mut s = scene(seed);
+            assert!(s.steer(Steer::Next), "a direction is always taken");
+            assert_ne!(s.plan[s.i].0, Seg::Diagram, "a direction leaves the diagram hold");
+            assert!(until_choosing(&mut s), "seed {seed}: no choice offered");
+            let n = s.choosing.as_ref().unwrap().options.len();
+            assert!(n >= 2, "seed {seed}: only {n} option(s)");
+            s.steer(Steer::Next);
+            assert_eq!(s.choosing.as_ref().unwrap().sel, 1);
+            let line = s.choosing.as_ref().unwrap().options[1].fold.line;
+            assert!(s.steer(Steer::Confirm));
+            assert!(!s.is_choosing());
+            let k = s.chosen.unwrap();
+            assert!((s.steps[k].fold.line.p.x - line.p.x).abs() < 1e-12, "the chosen fold is the one planned now");
+            // Let the fold land: its creases are by hand. Stop engaging so the
+            // rest of the cycle runs on its own.
+            s.engaged_until = f64::NEG_INFINITY;
+            let before = s.sheet.creases.len();
+            while s.sheet.creases.len() == before {
+                s.advance(0.05);
+            }
+            assert!(s.sheet.creases[before..].iter().all(|c| c.by_hand), "seed {seed}");
+            let mut worst: f64 = 0.0;
+            while !s.cycle_done {
+                s.advance(0.05);
+                let v = s.view();
+                for f in v.fixed.iter().chain(v.moving.iter()) {
+                    for &p in &f.poly {
+                        let (x, y) = v.cam.project(f.at(p)).unwrap();
+                        worst = worst.max((-x).max(x - s.w as f64).max(-y).max(y - s.h as f64));
+                    }
+                }
+            }
+            assert!(worst <= 0.0, "seed {seed}: after a choice the paper left the screen by {worst:.1} px");
+            let by_hand = s.sheet.creases.iter().filter(|c| c.by_hand).count();
+            assert!(by_hand > 0 && by_hand < s.sheet.creases.len(), "only the chosen fold is by hand");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_choice_folds_anyway_in_graphite() {
+        let mut s = scene(6);
+        s.steer(Steer::Prev);
+        assert!(until_choosing(&mut s));
+        s.engaged_until = f64::NEG_INFINITY;
+        let mut waited = 0.0;
+        while s.is_choosing() {
+            s.advance(0.1);
+            waited += 0.1;
+            assert!(waited < CHOICE_SECS + 1.0, "the choice never timed out");
+        }
+        assert!(waited >= CHOICE_SECS - 0.2, "timed out too early ({waited:.1} s)");
+        let before = s.sheet.creases.len();
+        while s.sheet.creases.len() == before {
+            s.advance(0.05);
+        }
+        assert!(s.sheet.creases[before..].iter().all(|c| !c.by_hand));
+    }
+
+    #[test]
+    fn choosing_preview_draws_guides_and_breathes() {
+        let mut s = scene(9);
+        s.steer(Steer::Next);
+        assert!(until_choosing(&mut s));
+        let v = s.view();
+        assert_eq!(v.guides.iter().filter(|g| g.2).count(), 1, "exactly one highlighted line");
+        assert!(v.guides.len() >= 2);
+        let k1 = s.redraw_key();
+        s.advance(0.05);
+        assert_ne!(s.redraw_key(), k1, "the preview keeps moving");
     }
 
     #[test]
