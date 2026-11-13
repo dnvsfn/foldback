@@ -104,16 +104,23 @@ gives the same pixels as inking everything at once.
 
 ## uConsole
 
-Runs as is: copy the ARM build to `~/.local/bin/foldback` and the icon in
-`packaging/foldback.desktop` to `~/Desktop/`. Started from the icon or as
-`foldback` in a terminal, it fills the screen at 1280×720 and keeps its sheet
-in `~/.local/share/foldback`. Keys are the keyboard ones above; the built-in
-gamepad is ignored, because only NextUI's button numbering is mapped.
+Runs as is. Build with
+`cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17`, copy
+`foldback` to `~/.local/bin/` on the device, and install the icon there with
+its path filled in:
+
+```
+sed "s|@BINDIR@|$HOME/.local/bin|" packaging/foldback.desktop > ~/Desktop/foldback.desktop
+```
+
+Started from the icon or as `foldback` in a terminal, it fills the screen at
+1280×720 and keeps its sheet in `~/.local/share/foldback`. The keyboard keys
+and the built-in gamepad (either mode) work as in the table above.
 
 ## Brick
 
 ```
-./deploy-brick.sh
+./deploy-brick.sh [ssh-host]     # default: $BRICK_HOST, else "brick"
 ```
 
 Builds for `aarch64-unknown-linux-gnu.2.17` (an old glibc baseline, so it runs
