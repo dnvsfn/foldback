@@ -50,7 +50,23 @@ pub enum Input {
 
 type Ptr = *mut c_void;
 
+#[repr(C)]
+struct DisplayMode {
+    format: u32,
+    w: c_int,
+    h: c_int,
+    refresh_rate: c_int,
+    driverdata: Ptr,
+}
+
 pub struct Sdl {
+    /// The size frames are drawn at: the screen's own when fullscreen.
+    pub w: usize,
+    pub h: usize,
+    /// Read gamepad buttons with NextUI's numbering. Only the Brick's launcher
+    /// turns this on (FOLDBACK_PAD=nextui): another pad numbers its buttons
+    /// differently, and in NextUI's numbering button 0 means quit.
+    nextui_pad: bool,
     _lib: Library,
     window: Ptr,
     renderer: Ptr,
@@ -73,7 +89,10 @@ fn candidates() -> &'static [&'static str] {
 }
 
 impl Sdl {
-    pub fn open(w: usize, h: usize, fullscreen: bool) -> Result<Sdl, String> {
+    /// Opens a window. With `size` None and `fullscreen`, frames are drawn at
+    /// the screen's own resolution (1024x768 on the Brick, 1280x720 on the
+    /// uConsole); otherwise at `size`, or the Brick's size by default.
+    pub fn open(size: Option<(usize, usize)>, fullscreen: bool) -> Result<Sdl, String> {
         let lib = candidates()
             .iter()
             .find_map(|p| unsafe { Library::new(*p) }.ok())
@@ -93,11 +112,26 @@ impl Sdl {
             let num_joy = sym!("SDL_NumJoysticks", unsafe extern "C" fn() -> c_int);
             let open_joy = sym!("SDL_JoystickOpen", unsafe extern "C" fn(c_int) -> Ptr);
             let show_cursor = sym!("SDL_ShowCursor", unsafe extern "C" fn(c_int) -> c_int);
+            let desktop_mode = sym!("SDL_GetDesktopDisplayMode", unsafe extern "C" fn(c_int, *mut DisplayMode) -> c_int);
             let err = || CStr::from_ptr(get_error()).to_string_lossy().into_owned();
 
             if init(INIT_VIDEO | INIT_JOYSTICK | INIT_EVENTS) != 0 {
                 return Err(format!("SDL_Init: {}", err()));
             }
+            let (w, h) = match size {
+                Some(s) => s,
+                None if fullscreen => {
+                    let mut m = DisplayMode { format: 0, w: 0, h: 0, refresh_rate: 0, driverdata: std::ptr::null_mut() };
+                    if desktop_mode(0, &mut m) == 0 && m.w > 0 && m.h > 0 {
+                        // A portrait panel turned to landscape still draws landscape.
+                        let (a, b) = (m.w.max(m.h) as usize, m.w.min(m.h) as usize);
+                        (a, b)
+                    } else {
+                        crate::render::DEFAULT_SIZE
+                    }
+                }
+                None => crate::render::DEFAULT_SIZE,
+            };
             let flags = WINDOW_SHOWN | WINDOW_ALLOW_HIGHDPI | if fullscreen { WINDOW_FULLSCREEN_DESKTOP } else { 0 };
             let window = create_window(c"foldback".as_ptr(), WINDOWPOS_CENTERED, WINDOWPOS_CENTERED, w as c_int, h as c_int, flags);
             if window.is_null() {
@@ -122,6 +156,9 @@ impl Sdl {
                 show_cursor(0);
             }
             Ok(Sdl {
+                w,
+                h,
+                nextui_pad: std::env::var("FOLDBACK_PAD").is_ok_and(|v| v == "nextui"),
                 window,
                 renderer,
                 texture,
@@ -172,7 +209,7 @@ impl Sdl {
                         out.push(i);
                     }
                 }
-                EV_JOYBUTTONDOWN | EV_JOYBUTTONUP => {
+                EV_JOYBUTTONDOWN | EV_JOYBUTTONUP if self.nextui_pad => {
                     let down = typ == EV_JOYBUTTONDOWN;
                     let i = match (b[12], down) {
                         (JOY_A, true) => Some(Input::Advance),
