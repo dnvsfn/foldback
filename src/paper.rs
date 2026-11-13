@@ -27,6 +27,8 @@ pub struct Crease {
     pub kind: Kind,
     /// Which fold made it (counts up over the sheet's whole life).
     pub born: u32,
+    /// A person chose this fold (it's inked in a second pen).
+    pub by_hand: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -83,7 +85,7 @@ pub fn apply(layers: &[Layer], fold: &Fold, born: u32) -> Step {
         if !mv.is_empty() && !st.is_empty() {
             if let Some((a, b)) = chord(&ly.poly, &lp) {
                 let kind = if fold.valley == ly.face_up() { Kind::Valley } else { Kind::Mountain };
-                creases.push(Crease { a, b, kind, born });
+                creases.push(Crease { a, b, kind, born, by_hand: false });
             }
         }
         if !st.is_empty() {
@@ -247,6 +249,26 @@ pub fn choose(layers: &[Layer], rng: &mut Rng, born: u32) -> Option<Step> {
     None
 }
 
+/// Up to `n` different next folds to offer a person, each a whole step.
+/// Lines that coincide count once.
+pub fn options(layers: &[Layer], rng: &mut Rng, born: u32, n: usize) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::new();
+    for _ in 0..n * 8 {
+        if out.len() == n {
+            break;
+        }
+        let Some(s) = choose(layers, rng, born) else { break };
+        let same = |o: &Step| {
+            let (a, b) = (o.fold.line, s.fold.line);
+            a.d.cross(b.d).abs() < 1e-6 && a.side(b.p).abs() < 1e-6
+        };
+        if !out.iter().any(same) {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// One evening's worth of folding: fold 3 to 6 times, then unfold.
 pub fn plan(rng: &mut Rng, first_born: u32) -> Vec<Step> {
     let want = 3 + rng.below(4);
@@ -284,7 +306,8 @@ impl Sheet {
         let mut s = format!("foldback 1\nfolds {}\ncycles {}\n", self.folds, self.cycles);
         for c in &self.creases {
             let k = if c.kind == Kind::Valley { 'v' } else { 'm' };
-            s.push_str(&format!("{k} {} {:.7} {:.7} {:.7} {:.7}\n", c.born, c.a.x, c.a.y, c.b.x, c.b.y));
+            let hand = if c.by_hand { " h" } else { "" };
+            s.push_str(&format!("{k} {} {:.7} {:.7} {:.7} {:.7}{hand}\n", c.born, c.a.x, c.a.y, c.b.x, c.b.y));
         }
         s
     }
@@ -300,12 +323,15 @@ impl Sheet {
             match f.as_slice() {
                 ["folds", n] => sh.folds = n.parse().ok()?,
                 ["cycles", n] => sh.cycles = n.parse().ok()?,
-                [k @ ("v" | "m"), g, ax, ay, bx, by] => sh.creases.push(Crease {
-                    kind: if *k == "v" { Kind::Valley } else { Kind::Mountain },
-                    born: g.parse().ok()?,
-                    a: v2(ax.parse().ok()?, ay.parse().ok()?),
-                    b: v2(bx.parse().ok()?, by.parse().ok()?),
-                }),
+                [k @ ("v" | "m"), g, ax, ay, bx, by, rest @ ..] if rest.is_empty() || rest == ["h"] => {
+                    sh.creases.push(Crease {
+                        kind: if *k == "v" { Kind::Valley } else { Kind::Mountain },
+                        born: g.parse().ok()?,
+                        a: v2(ax.parse().ok()?, ay.parse().ok()?),
+                        b: v2(bx.parse().ok()?, by.parse().ok()?),
+                        by_hand: rest == ["h"],
+                    })
+                }
                 [] => {}
                 _ => return None,
             }
@@ -395,13 +421,37 @@ mod tests {
     }
 
     #[test]
+    fn options_are_distinct_folds() {
+        let mut total = 0;
+        for seed in 1..30u64 {
+            let mut rng = Rng::new(seed);
+            let os = options(&flat(), &mut rng, 0, 3);
+            assert!(!os.is_empty());
+            for i in 0..os.len() {
+                for j in i + 1..os.len() {
+                    let (a, b) = (os[i].fold.line, os[j].fold.line);
+                    assert!(!(a.d.cross(b.d).abs() < 1e-6 && a.side(b.p).abs() < 1e-6), "seed {seed}: duplicate option");
+                }
+            }
+            total += os.len();
+        }
+        assert!(total >= 29 * 3 - 5, "a fresh sheet should nearly always offer three folds ({total})");
+    }
+
+    #[test]
     fn text_roundtrip() {
         let mut sh = Sheet::new();
         sh.folds = 7;
         sh.cycles = 2;
-        sh.creases.push(Crease { a: v2(0.0, 0.25), b: v2(1.0, 0.75), kind: Kind::Mountain, born: 6 });
+        sh.creases.push(Crease { a: v2(0.0, 0.25), b: v2(1.0, 0.75), kind: Kind::Mountain, born: 6, by_hand: false });
+        sh.creases.push(Crease { a: v2(0.5, 0.0), b: v2(0.5, 1.0), kind: Kind::Valley, born: 7, by_hand: true });
         let back = Sheet::from_text(&sh.to_text()).unwrap();
-        assert_eq!((back.folds, back.cycles, back.creases.len()), (7, 2, 1));
+        assert_eq!((back.folds, back.cycles, back.creases.len()), (7, 2, 2));
+        assert!(!back.creases[0].by_hand && back.creases[1].by_hand);
+        // Sheets saved before by-hand folds existed still load.
+        let old = "foldback 1\nfolds 1\ncycles 0\nv 0 0.0 0.5 1.0 0.5\n";
+        assert_eq!(Sheet::from_text(old).unwrap().creases.len(), 1);
+        assert!(Sheet::from_text("foldback 1\nv 0 0 0 1 1 x\n").is_none(), "unknown flag");
         assert_eq!(back.creases[0].kind, Kind::Mountain);
         assert!(back.creases[0].b.dist(v2(1.0, 0.75)) < 1e-6);
         assert!(Sheet::from_text("garbage").is_none());
