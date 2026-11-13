@@ -324,18 +324,55 @@ const INK_TAU: f32 = 12.0;
 /// Past this age a crease is at the floor (exp(-4) of the way) and gets settled.
 const SETTLE_AGE: u32 = 48;
 
+#[cfg(test)]
 pub fn ink_alpha(age: u32) -> f32 {
-    if age >= SETTLE_AGE { INK_FLOOR } else { INK_FLOOR + (INK_NEW - INK_FLOOR) * (-(age as f32) / INK_TAU).exp() }
+    ink_alpha_floor(age, INK_FLOOR)
+}
+
+fn ink_alpha_floor(age: u32, floor: f32) -> f32 {
+    if age >= SETTLE_AGE { floor } else { floor + (INK_NEW - floor) * (-(age as f32) / INK_TAU).exp() }
+}
+
+/// How the paper keeps its history (FOLDBACK_LOOK, while choosing one):
+/// a: old creases fade to faint ink (as built); b: quieter, fainter ink and
+/// paper fibre; c: every crease is pressed into the paper as relief, and only
+/// recent folds carry ink.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Look {
+    Ink,
+    Quiet,
+    Emboss,
+}
+
+impl Look {
+    pub fn from_env() -> Look {
+        match std::env::var("FOLDBACK_LOOK").as_deref() {
+            Ok("b") => Look::Quiet,
+            Ok("c") => Look::Emboss,
+            _ => Look::Ink,
+        }
+    }
+    fn fibre(self) -> f32 {
+        if self == Look::Ink { 0.024 } else { 0.012 }
+    }
+    fn floor(self) -> f32 {
+        match self {
+            Look::Ink => INK_FLOOR,
+            Look::Quiet => 0.035,
+            Look::Emboss => 0.0,
+        }
+    }
 }
 
 impl Renderer {
     pub fn new(w: usize, h: usize) -> Renderer {
         let mut base = vec![0u32; TEX * TEX];
+        let fibre = Look::from_env().fibre();
         for y in 0..TEX {
             for x in 0..TEX {
                 // Fibre: soft low-frequency mottling plus fine grain.
                 let n = 0.6 * vnoise(x as f32 / 90.0, y as f32 / 90.0) + 0.4 * vnoise(x as f32 / 7.0, y as f32 / 3.5);
-                let k = 0.988 + 0.024 * n;
+                let k = 1.0 - fibre / 2.0 + fibre * n;
                 base[y * TEX + x] = pack([PAPER[0] * k, PAPER[1] * k, PAPER[2] * k]);
             }
         }
@@ -606,6 +643,9 @@ impl Renderer {
 /// so the live app can run it on its own thread: inking a fold takes long
 /// enough on the Brick to show as a stutter.
 pub struct Inker {
+    look: Look,
+    /// Creases already pressed into the settled layer as relief (Emboss).
+    relief_upto: usize,
     base: Vec<u32>,
     /// Base paper plus every crease old enough to have faded to the floor,
     /// drawn once. Only recent creases are redrawn when a fold lands.
@@ -620,6 +660,8 @@ pub struct Inker {
 impl Inker {
     pub fn new(base: Vec<u32>) -> Inker {
         Inker {
+            look: Look::from_env(),
+            relief_upto: 0,
             settled_front: base.clone(),
             settled_back: base.clone(),
             settled_upto: 0,
@@ -639,9 +681,20 @@ impl Inker {
             self.settled_front.copy_from_slice(&self.base);
             self.settled_back.copy_from_slice(&self.base);
             self.settled_upto = 0;
+            self.relief_upto = 0;
         }
-        for c in creases.iter().filter(|c| c.born >= self.settled_upto && c.born < settle_before) {
-            stroke(&mut self.settled_front, &mut self.settled_back, c, INK_FLOOR);
+        if self.look == Look::Emboss {
+            // A crease is pressed into the paper the moment it's made, for good.
+            for c in &creases[self.relief_upto.min(creases.len())..] {
+                relief(&mut self.settled_front, &mut self.settled_back, c);
+            }
+            self.relief_upto = creases.len();
+        }
+        let floor = self.look.floor();
+        if floor > 0.0 {
+            for c in creases.iter().filter(|c| c.born >= self.settled_upto && c.born < settle_before) {
+                stroke(&mut self.settled_front, &mut self.settled_back, c, floor);
+            }
         }
         self.settled_upto = self.settled_upto.max(settle_before);
         self.front.copy_from_slice(&self.settled_front);
@@ -649,7 +702,7 @@ impl Inker {
         let mut recent: Vec<&Crease> = creases.iter().filter(|c| c.born >= settle_before).collect();
         recent.sort_by_key(|c| c.born);
         for c in recent {
-            stroke(&mut self.front, &mut self.back, c, ink_alpha(latest.saturating_sub(c.born)));
+            stroke(&mut self.front, &mut self.back, c, ink_alpha_floor(latest.saturating_sub(c.born), floor));
         }
     }
 
@@ -670,6 +723,37 @@ pub fn spawn_inker(base: Vec<u32>) -> (std::sync::mpsc::Sender<(Vec<Crease>, u32
         }
     });
     (job_tx, done_rx)
+}
+
+/// A crease pressed into the paper: a fine lit edge and a shadowed edge either
+/// side of the line. Mountains are ridges, valleys grooves; from the back each
+/// is the other. Light comes from the upper left of the sheet.
+fn relief(front: &mut [u32], back: &mut [u32], c: &Crease) {
+    let s = TEX as f64;
+    let (a, b) = ((c.a.x * s, (1.0 - c.a.y) * s), (c.b.x * s, (1.0 - c.b.y) * s));
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+    let (nx, ny) = (-dy / len, dx / len);
+    // Which side of the line faces the light (texture y runs down the sheet).
+    let lit_side = if nx * -0.6 + ny * -0.8 > 0.0 { 1.0 } else { -1.0 };
+    let ridge_front = c.kind == Kind::Mountain;
+    for (tex, ridge) in [(front, ridge_front), (back, !ridge_front)] {
+        for (side, bright) in [(lit_side, ridge), (-lit_side, !ridge)] {
+            let o = (nx * 0.9 * side, ny * 0.9 * side);
+            let (pa, pb) = ((a.0 + o.0, a.1 + o.1), (b.0 + o.0, b.1 + o.1));
+            aa_line(pa, pb, 1.2, TEX, TEX, |x, y, cov, _| {
+                let i = y * TEX + x;
+                let p = unpack(tex[i]);
+                tex[i] = if bright {
+                    let t = 0.14 * cov;
+                    pack(std::array::from_fn(|j| p[j] + (1.0 - p[j]) * t))
+                } else {
+                    let t = 0.08 * cov;
+                    pack(std::array::from_fn(|j| p[j] * (1.0 - t)))
+                };
+            });
+        }
+    }
 }
 
 fn stroke(front: &mut [u32], back: &mut [u32], c: &Crease, alpha: f32) {
