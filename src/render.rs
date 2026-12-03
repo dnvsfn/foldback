@@ -316,63 +316,28 @@ pub struct Renderer {
     pub back: Vec<u32>,
 }
 
-/// Ink darkness by age in folds: newest darkest, then down to a faint floor.
-/// Folds that recur (midlines, diagonals) stack up and read as worn creases.
+/// Ink darkness by age in folds: newest darkest, then gone. What stays is the
+/// crease itself, pressed into the paper as relief (see `relief`). Folds that
+/// recur (midlines, diagonals) stack up and read as worn creases.
 pub const INK_NEW: f32 = 0.80;
-pub const INK_FLOOR: f32 = 0.07;
 const INK_TAU: f32 = 12.0;
-/// Past this age a crease is at the floor (exp(-4) of the way) and gets settled.
-const SETTLE_AGE: u32 = 48;
+/// Past this age a crease carries no ink (exp(-4) of it is left).
+const INK_AGE: u32 = 48;
+/// How far the paper's fibre mottles it.
+const FIBRE: f32 = 0.012;
 
-#[cfg(test)]
-pub fn ink_alpha(age: u32) -> f32 {
-    ink_alpha_floor(age, INK_FLOOR)
-}
-
-fn ink_alpha_floor(age: u32, floor: f32) -> f32 {
-    if age >= SETTLE_AGE { floor } else { floor + (INK_NEW - floor) * (-(age as f32) / INK_TAU).exp() }
-}
-
-/// How the paper keeps its history (FOLDBACK_LOOK, while choosing one):
-/// a: old creases fade to faint ink (as built); b: quieter, fainter ink and
-/// paper fibre; c: every crease is pressed into the paper as relief, and only
-/// recent folds carry ink.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Look {
-    Ink,
-    Quiet,
-    Emboss,
-}
-
-impl Look {
-    pub fn from_env() -> Look {
-        match std::env::var("FOLDBACK_LOOK").as_deref() {
-            Ok("b") => Look::Quiet,
-            Ok("c") => Look::Emboss,
-            _ => Look::Ink,
-        }
-    }
-    fn fibre(self) -> f32 {
-        if self == Look::Ink { 0.024 } else { 0.012 }
-    }
-    fn floor(self) -> f32 {
-        match self {
-            Look::Ink => INK_FLOOR,
-            Look::Quiet => 0.035,
-            Look::Emboss => 0.0,
-        }
-    }
+fn ink_alpha(age: u32) -> f32 {
+    if age >= INK_AGE { 0.0 } else { INK_NEW * (-(age as f32) / INK_TAU).exp() }
 }
 
 impl Renderer {
     pub fn new(w: usize, h: usize) -> Renderer {
         let mut base = vec![0u32; TEX * TEX];
-        let fibre = Look::from_env().fibre();
         for y in 0..TEX {
             for x in 0..TEX {
                 // Fibre: soft low-frequency mottling plus fine grain.
                 let n = 0.6 * vnoise(x as f32 / 90.0, y as f32 / 90.0) + 0.4 * vnoise(x as f32 / 7.0, y as f32 / 3.5);
-                let k = 1.0 - fibre / 2.0 + fibre * n;
+                let k = 1.0 - FIBRE / 2.0 + FIBRE * n;
                 base[y * TEX + x] = pack([PAPER[0] * k, PAPER[1] * k, PAPER[2] * k]);
             }
         }
@@ -663,16 +628,15 @@ impl Renderer {
 /// so the live app can run it on its own thread: inking a fold takes long
 /// enough on the Brick to show as a stutter.
 pub struct Inker {
-    look: Look,
-    /// Creases already pressed into the settled layer as relief (Emboss).
-    relief_upto: usize,
     base: Vec<u32>,
-    /// Base paper plus every crease old enough to have faded to the floor,
-    /// drawn once. Only recent creases are redrawn when a fold lands.
-    settled_front: Vec<u32>,
-    settled_back: Vec<u32>,
-    /// Creases born before this fold number are in the settled layer.
-    settled_upto: u32,
+    /// Base paper plus the relief of every crease so far, each pressed once.
+    /// Only the ink on recent creases is redrawn when a fold lands.
+    pressed_front: Vec<u32>,
+    pressed_back: Vec<u32>,
+    /// How many creases are pressed, and the latest fold when they were: a
+    /// sheet with less history than that is a different sheet.
+    pressed: usize,
+    latest: u32,
     pub front: Vec<u32>,
     pub back: Vec<u32>,
 }
@@ -680,52 +644,40 @@ pub struct Inker {
 impl Inker {
     pub fn new(base: Vec<u32>) -> Inker {
         Inker {
-            look: Look::from_env(),
-            relief_upto: 0,
-            settled_front: base.clone(),
-            settled_back: base.clone(),
-            settled_upto: 0,
+            pressed_front: base.clone(),
+            pressed_back: base.clone(),
+            pressed: 0,
+            latest: 0,
             front: base.clone(),
             back: base.clone(),
             base,
         }
     }
 
-    /// Redraw the crease drawing on both sides of the paper. Ink darkness says
-    /// how recent a crease is (see `ink_alpha`). The back shows the ink through
-    /// the paper, faintly.
+    /// Redraw the crease drawing on both sides of the paper. Every crease is
+    /// pressed in as relief for good; ink darkness says how recent it is (see
+    /// `ink_alpha`). The back shows the ink through the paper, faintly.
     pub fn ink(&mut self, creases: &[Crease], latest: u32) {
-        let settle_before = latest.saturating_sub(SETTLE_AGE);
-        if creases.is_empty() || settle_before < self.settled_upto {
-            // A new sheet (or an older one loaded): start the settled layer over.
-            self.settled_front.copy_from_slice(&self.base);
-            self.settled_back.copy_from_slice(&self.base);
-            self.settled_upto = 0;
-            self.relief_upto = 0;
+        if creases.len() < self.pressed || latest < self.latest {
+            // A new sheet (or an older one loaded): start over on plain paper.
+            self.pressed_front.copy_from_slice(&self.base);
+            self.pressed_back.copy_from_slice(&self.base);
+            self.pressed = 0;
         }
-        if self.look == Look::Emboss {
-            // A crease is pressed into the paper the moment it's made, for good.
-            for c in &creases[self.relief_upto.min(creases.len())..] {
-                relief(&mut self.settled_front, &mut self.settled_back, c);
-            }
-            self.relief_upto = creases.len();
+        for c in &creases[self.pressed..] {
+            relief(&mut self.pressed_front, &mut self.pressed_back, c);
         }
-        let floor = self.look.floor();
-        if floor > 0.0 {
-            for c in creases.iter().filter(|c| c.born >= self.settled_upto && c.born < settle_before) {
-                stroke(&mut self.settled_front, &mut self.settled_back, c, floor);
-            }
-        }
-        self.settled_upto = self.settled_upto.max(settle_before);
-        self.front.copy_from_slice(&self.settled_front);
-        self.back.copy_from_slice(&self.settled_back);
-        let mut recent: Vec<&Crease> = creases.iter().filter(|c| c.born >= settle_before).collect();
+        self.pressed = creases.len();
+        self.latest = latest;
+        self.front.copy_from_slice(&self.pressed_front);
+        self.back.copy_from_slice(&self.pressed_back);
+        let age = |c: &Crease| latest.saturating_sub(c.born);
+        let mut recent: Vec<&Crease> = creases.iter().filter(|c| age(c) < INK_AGE).collect();
         recent.sort_by_key(|c| c.born);
         for c in recent {
-            stroke(&mut self.front, &mut self.back, c, ink_alpha_floor(latest.saturating_sub(c.born), floor));
+            stroke(&mut self.front, &mut self.back, c, ink_alpha(age(c)));
         }
     }
-
 }
 
 /// A thread that inks in the background: send it (creases, latest fold),
@@ -909,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn settled_layer_matches_a_full_redraw() {
+    fn pressed_layer_matches_a_full_redraw() {
         use crate::geom::v2;
         let mk = |born: u32, y: f64| Crease { a: v2(0.0, y), b: v2(1.0, y + 0.1), kind: Kind::Valley, born, by_hand: false };
         let creases: Vec<Crease> = (0..120).map(|i| mk(i, (i as f64 * 0.37) % 0.85)).collect();
@@ -923,8 +875,42 @@ mod tests {
         let diff = a.front.iter().zip(&b.front).filter(|(x, y)| x != y).count();
         assert!(diff == 0, "{diff} texels differ between incremental and full inking");
         assert!(ink_alpha(0) > ink_alpha(10) && ink_alpha(10) > ink_alpha(47));
-        assert_eq!(ink_alpha(48), INK_FLOOR);
-        assert!((ink_alpha(47) - INK_FLOOR) < 0.02, "no visible step at the settle age");
+        assert_eq!(ink_alpha(48), 0.0);
+        assert!(ink_alpha(47) < 0.02, "no visible step where the ink runs out");
+    }
+
+    #[test]
+    fn an_old_crease_keeps_its_relief_after_its_ink_is_gone() {
+        use crate::geom::v2;
+        let c = Crease { a: v2(0.0, 0.3), b: v2(1.0, 0.6), kind: Kind::Valley, born: 0, by_hand: false };
+        let mut r = Renderer::new(W, H);
+        let (front, back) = (r.front.clone(), r.back.clone());
+        r.ink(std::slice::from_ref(&c), INK_AGE);
+        let changed = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count();
+        assert!(changed(&r.front, &front) > TEX && changed(&r.back, &back) > TEX, "the crease shows on both sides");
+        let mut later = Renderer::new(W, H);
+        later.ink(std::slice::from_ref(&c), 5000);
+        assert!(later.front == r.front && later.back == r.back, "and stays as it is");
+    }
+
+    #[test]
+    fn a_new_sheet_starts_without_the_old_relief() {
+        use crate::geom::v2;
+        let mk = |born: u32, y: f64| Crease { a: v2(0.0, y), b: v2(1.0, 0.5), kind: Kind::Mountain, born, by_hand: false };
+        let old: Vec<Crease> = (0..10).map(|i| mk(i, i as f64 / 10.0)).collect();
+        // Straight to a one-crease sheet, with no empty sheet inked between.
+        let new = [mk(0, 0.95)];
+        let mut reused = Renderer::new(W, H);
+        reused.ink(&old, 9);
+        reused.ink(&new, 0);
+        let mut fresh = Renderer::new(W, H);
+        fresh.ink(&new, 0);
+        assert!(reused.front == fresh.front && reused.back == fresh.back, "old creases left on a new sheet");
+        // As many creases as before, but an earlier fold: also a new sheet.
+        let mut reused = Renderer::new(W, H);
+        reused.ink(&old[9..], 9);
+        reused.ink(&new, 0);
+        assert!(reused.front == fresh.front && reused.back == fresh.back, "old crease left on a same-sized sheet");
     }
 
     #[test]
