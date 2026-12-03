@@ -4,8 +4,9 @@ A sheet of paper that remembers every fold.
 
 It folds itself under a desk lamp, holds the form, unfolds, and every fold it
 made stays on the flat sheet as a crease, drawn in origami notation. Over an
-evening the sheet becomes a crease pattern written by its own history. Made for
-the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
+evening the sheet becomes a crease pattern written by its own history. It
+runs on Linux, from a desktop to a small handheld, and on a Mac, with a
+keyboard or a gamepad.
 
 ![a creased sheet mid-fold under the lamp: dashed ink on the sheet inside, pressed creases on the turning flap](docs/screenshot.jpg)
 
@@ -63,33 +64,69 @@ it takes the highlighted fold itself, in graphite.
 
 ## Keys
 
-| Brick | Keyboard | |
+| Gamepad | Keyboard | |
 |---|---|---|
 | A | space | get on with it (skip to the end of the current move) |
 | X | d | stay in the diagram view |
 | Start | p | pause |
-| hold Y 2 s | hold n 2 s | new sheet; the old drawing is kept as `data/sheets/sheet-NNN.png` |
-| D-pad | arrows | choose the next fold (see above) |
-| L1 / R1 | s / f | save the crease drawing / the frame |
-| B or Menu | Esc or q | quit (the sheet is saved) |
+| hold Y 2 s | hold n 2 s | new sheet; the old drawing is kept as `sheets/sheet-NNN.png` |
+| D-pad or left stick | arrows | choose the next fold (see above) |
+| left shoulder or Back / right shoulder | s / f | save the crease drawing / the frame |
+| B or Guide | Esc or q | quit (the sheet is saved) |
 
-On the uConsole, the built-in gamepad works in both of its modes (the switch
-on the back): in game mode A/B/X/Y/select/start as above, D-pad on the axes;
-in keyboard mode it types j/k/u/i, space and Return, which are mapped too.
+Button names are SDL's, so A is the bottom face button on most pads. A
+handheld's power key saves and quits; `--idle MINUTES` does the same after that
+long with nothing pressed, so a battery isn't drained.
 
-The sheet persists between runs in `data/sheet.txt`, written after every cycle.
+### Other pads and keys
+
+SDL knows most gamepads. For one it doesn't (a handheld's built-in buttons,
+say), foldback prints the pad's name when it starts; describe it in
+`controls.txt` in the data folder:
+
+```
+# an SDL controller mapping, without the GUID and name at its front
+pad a:b1,b:b2,x:b0,y:b3,back:b8,start:b9,dpleft:-a0,dpright:+a0,dpup:-a1,dpdown:+a1
+# extra keys: advance diagram pause new drawing frame quit left right up down
+key j advance
+```
+
+`b1` is the pad's button 1, `a0` its axis 0 and `h0.1` its hat 0, up (right is
+2, down 4, left 8). The mapping applies to every pad connected. Until a pad is
+mapped, its buttons do nothing but keep `--idle` from running out.
+
+The sheet persists between runs in `sheet.txt`, written after every cycle.
 Starting a new sheet never deletes the old one: it is archived first.
 
 ## Run
 
 ```
-cargo run --release              # Mac: a 1024x768 window (needs `brew install sdl2`)
+cargo run --release              # needs SDL2 installed
 foldback --help
 ```
 
-SDL2 is loaded at runtime (`src/sdl.rs`), not linked, so one build works with
-whatever libSDL2 the machine has. On the Brick that is the same library NextUI
-draws with; buttons come through SDL's joystick API with NextUI's numbering.
+| | Install SDL2 | Opens | Data folder |
+|---|---|---|---|
+| Linux | `libsdl2-2.0-0` (Debian), `sdl2` (Arch) | fullscreen, at the screen's size | `~/.local/share/foldback` |
+| macOS | `brew install sdl2` | a 1024×768 window | `./foldback-data` |
+
+`--window`, `--size` and `--data` (or `FOLDBACK_DATA`) change that. SDL2 is
+loaded at runtime (`src/sdl.rs`), not linked, so one build works with whatever
+libSDL2 the machine has.
+
+To add it to a Linux desktop, copy the binary to `~/.local/bin` and install the
+icon with its path filled in:
+
+```
+sed "s|@BINDIR@|$HOME/.local/bin|" packaging/foldback.desktop > ~/.local/share/applications/foldback.desktop
+```
+
+To build for an ARM Linux handheld or board from another machine, with
+`cargo-zigbuild` and against an old glibc so it runs on old firmware:
+
+```
+cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17
+```
 
 ## Checks
 
@@ -104,33 +141,6 @@ The tests check that paper area is conserved through every fold, that creases
 stay on the sheet, that the first fold of a fresh sheet runs edge to edge, that
 the paper stays on screen through whole cycles, and that inking fold by fold
 gives the same pixels as inking everything at once.
-
-## uConsole
-
-Runs as is. Build with
-`cargo zigbuild --release --target aarch64-unknown-linux-gnu.2.17`, copy
-`foldback` to `~/.local/bin/` on the device, and install the icon there with
-its path filled in:
-
-```
-sed "s|@BINDIR@|$HOME/.local/bin|" packaging/foldback.desktop > ~/Desktop/foldback.desktop
-```
-
-Started from the icon or as `foldback` in a terminal, it fills the screen at
-1280×720 and keeps its sheet in `~/.local/share/foldback`. The keyboard keys
-and the built-in gamepad (either mode) work as in the table above.
-
-## Brick
-
-```
-./deploy-brick.sh [ssh-host]     # default: $BRICK_HOST, else "brick"
-```
-
-Builds for `aarch64-unknown-linux-gnu.2.17` (an old glibc baseline, so it runs
-whatever the firmware's glibc is), copies `foldback` and `launch.sh` to
-`/mnt/SDCARD/Tools/tg5040/Foldback.pak/`, and checks the copy by md5. It then
-shows up under Tools. Output goes to `Foldback.pak/log.txt`. The launcher sets
-`FOLDBACK_PAD=nextui`, which turns on NextUI's gamepad numbering.
 
 ## Performance
 
@@ -147,7 +157,7 @@ drawn:
 - Ink is drawn on its own thread, so a landing fold doesn't stall a frame, and
   the lamp is relit only in the still diagram hold.
 
-On the uConsole (Cortex-A72) at 1280×720: about 8 ms for a frame of a turning
+On a Cortex-A72 handheld at 1280×720: about 8 ms for a frame of a turning
 flap, 40 ms for a full redraw while the camera moves; in a minute's run, 2 or 3
 frames over 60 ms, one of them in the still diagram hold. Inking a landed fold
 takes about 200 ms, off the drawing thread. An evening-old sheet shows its ink
