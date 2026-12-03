@@ -3,6 +3,7 @@ name = "foldback"
 version = "0.1.0"
 edition = "2024"
 description = "A sheet of paper that remembers every fold"
+license = "MIT"
 publish = false
 
 [dependencies]

@@ -160,3 +160,7 @@ frames can press keys: `--frames DIR --at 6,8 --press 1:right,7:a`.
 `FOLDBACK_LOOK` picks how the paper keeps its history while one is chosen: `a`
 (default) old creases fade to faint ink; `b` quieter ink and paper fibre; `c`
 every crease pressed into the paper as relief, ink only on recent folds.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
