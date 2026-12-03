@@ -6,12 +6,14 @@
 //! becomes a crease pattern written by its own history. The sheet persists
 //! between runs; starting a new one archives the old drawing as a PNG.
 
+mod controls;
 mod geom;
 mod paper;
 mod render;
 mod scene;
 mod sdl;
 
+use controls::{Controls, Input};
 use paper::Sheet;
 use render::{Renderer, DEFAULT_SIZE, TEX};
 use scene::Scene;
@@ -29,10 +31,10 @@ usage: foldback [options]
   --speed K          run time K times faster
   --window           windowed even on Linux (default: fullscreen on Linux)
   --size WxH         draw at this size (default: the screen's own when
-                     fullscreen, else 1024x768, the Brick's)
+                     fullscreen, else 1024x768)
   --fresh            start a new sheet without archiving the current one
   --idle MINUTES     save and quit after this long with no button pressed
-                     (the Brick's launcher uses 30 so the battery isn't drained)
+                     (so a handheld can sleep)
 
 checks (no window):
   --frames DIR --at T1,T2,...   write PNG frames at those seconds
@@ -40,12 +42,13 @@ checks (no window):
   --cycles N --diagram FILE     run N cycles headless, write the crease drawing
   --bench N                     time N frames of a fold, and a full redraw
 
-keys:  arrows/D-pad: choose the next fold yourself (A confirms; left alone
+keys:  arrows/D-pad/left stick: choose the next fold yourself (A confirms; left alone
        for 8 s it picks the highlighted one); your folds are inked in red
        A/space advance · X/d hold the diagram · Start/p pause
-       L1/s save the crease drawing · R1/f save the frame
+       L1/back/s save the crease drawing · R1/f save the frame
        hold Y/n 2 s: new sheet (the old drawing is kept as a PNG)
-       B/Menu/Esc/q quit · power button: save and quit
+       B/guide/Esc/q quit · power button: save and quit
+       <data>/controls.txt can map other pads and keys (see the README)
 ";
 
 struct Args {
@@ -129,7 +132,7 @@ fn args() -> Result<Args, String> {
     Ok(a)
 }
 
-/// Where the sheet lives: $FOLDBACK_DATA (the Brick's launcher sets it), else
+/// Where the sheet lives: $FOLDBACK_DATA, else
 /// on Linux the usual per-user data folder, else ./foldback-data.
 fn default_data() -> PathBuf {
     if let Some(d) = std::env::var_os("FOLDBACK_DATA") {
@@ -154,10 +157,19 @@ fn load(data: &Path) -> Sheet {
     std::fs::read_to_string(data.join("sheet.txt")).ok().and_then(|t| Sheet::from_text(&t)).unwrap_or_else(Sheet::new)
 }
 
+fn load_controls(data: &Path) -> Controls {
+    let Ok(text) = std::fs::read_to_string(data.join("controls.txt")) else { return Controls::default() };
+    let (c, bad) = Controls::parse(&text);
+    for b in bad {
+        eprintln!("foldback: controls.txt, {b}");
+    }
+    c
+}
+
 fn save(data: &Path, sheet: &Sheet) {
     let _ = std::fs::create_dir_all(data);
     let tmp = data.join("sheet.txt.tmp");
-    // Write then rename: the Brick's SD card is FAT32 and may lose power.
+    // Write then rename: a handheld's SD card may be FAT32 and lose power.
     if std::fs::write(&tmp, sheet.to_text()).is_ok() {
         let _ = std::fs::rename(&tmp, data.join("sheet.txt"));
     }
@@ -263,8 +275,8 @@ impl Engine {
                 }
             }
         }
-        // The lamp drifts over the hour. Relighting costs ~120 ms on the
-        // uConsole, so it happens only in the diagram hold, where the picture
+        // The lamp drifts over the hour. Relighting costs ~120 ms on a
+        // small ARM board, so it happens only in the diagram hold, where the picture
         // is still and one slow frame can't be seen: about once a cycle.
         if s.in_diagram_hold() && s.clock - self.lamp_at > 20.0 {
             self.lamp_at = s.clock;
@@ -296,12 +308,12 @@ fn main() {
     let sheet = if a.fresh { Sheet::new() } else { load(&a.data) };
     let seed = a.seed.unwrap_or_else(clock_seed);
     let headless = a.frames.is_some() || a.cycles.is_some() || a.bench.is_some();
-    // Live runs ask SDL for the screen's size first; checks use --size or the Brick's.
+    // Live runs ask SDL for the screen's size first; checks use --size or DEFAULT_SIZE.
     let mut sdl = None;
     let (w, h) = if headless {
         a.size.unwrap_or(DEFAULT_SIZE)
     } else {
-        match sdl::Sdl::open(a.size, !a.window) {
+        match sdl::Sdl::open(a.size, !a.window, load_controls(&a.data)) {
             Ok(x) => {
                 let wh = (x.w, x.h);
                 sdl = Some(x);
@@ -443,17 +455,17 @@ fn main() {
     }
 
     let mut sdl = sdl.expect("opened above");
-    eprintln!("foldback: drawing at {w}x{h}, gamepad {:?}", sdl.pad);
+    eprintln!("foldback: drawing at {w}x{h}");
     let mut e = Engine::new(&s);
     e.ink_in_background();
     let mut last = Instant::now();
     let mut y_down: Option<Instant> = None;
     let mut last_input = Instant::now();
-    // FOLDBACK_DEBUG=1 logs inputs and segment changes (to log.txt on the Brick).
+    // FOLDBACK_DEBUG=1 logs inputs and segment changes.
     let debug = std::env::var_os("FOLDBACK_DEBUG").is_some();
     let started = Instant::now();
     let mut last_seg = String::new();
-    // Once a minute, how long frames took (to log.txt on the Brick).
+    // Once a minute, how long frames took.
     let (mut drawn, mut draw_ms, mut worst_ms, mut since) = (0u32, 0.0f64, 0.0f64, Instant::now());
     'run: loop {
         let events = sdl.events();
@@ -465,36 +477,36 @@ fn main() {
                 eprintln!("foldback: {:7.2}s input {i:?} during {}", started.elapsed().as_secs_f64(), s.segment());
             }
             match i {
-                sdl::Input::Quit => break 'run,
-                sdl::Input::Advance => {
+                Input::Quit => break 'run,
+                Input::Advance => {
                     // A confirms a fold being chosen; otherwise it skips ahead.
                     if !s.steer(scene::Steer::Confirm) {
                         s.skip();
                     }
                 }
-                sdl::Input::Left | sdl::Input::Up => {
+                Input::Left | Input::Up => {
                     s.steer(scene::Steer::Prev);
                 }
-                sdl::Input::Right | sdl::Input::Down => {
+                Input::Right | Input::Down => {
                     s.steer(scene::Steer::Next);
                 }
-                sdl::Input::Diagram => s.diagram_lock = !s.diagram_lock,
-                sdl::Input::Pause => s.paused = !s.paused,
-                sdl::Input::NewDown => y_down = Some(Instant::now()),
-                sdl::Input::NewUp => y_down = None,
-                sdl::Input::Power => {
+                Input::Diagram => s.diagram_lock = !s.diagram_lock,
+                Input::Pause => s.paused = !s.paused,
+                Input::NewDown => y_down = Some(Instant::now()),
+                Input::NewUp => y_down = None,
+                Input::Power => {
                     eprintln!("foldback: power button, saving and quitting");
                     break 'run;
                 }
-                sdl::Input::SaveDrawing => match keep(&a.data, "drawings", "drawing", &e.r.front, TEX, TEX) {
+                Input::SaveDrawing => match keep(&a.data, "drawings", "drawing", &e.r.front, TEX, TEX) {
                     Some(p) => eprintln!("foldback: saved {}", p.display()),
                     None => eprintln!("foldback: could not save the drawing in {}", a.data.display()),
                 },
-                sdl::Input::SaveFrame => match keep(&a.data, "frames", "frame", &e.fb, w, h) {
+                Input::SaveFrame => match keep(&a.data, "frames", "frame", &e.fb, w, h) {
                     Some(p) => eprintln!("foldback: saved {}", p.display()),
                     None => eprintln!("foldback: could not save the frame in {}", a.data.display()),
                 },
-                sdl::Input::Other => {}
+                Input::Other => {}
             }
         }
         if let Some(m) = a.idle {

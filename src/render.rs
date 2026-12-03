@@ -8,7 +8,7 @@
 use crate::geom::V2;
 use crate::paper::{Crease, Kind};
 
-/// The Brick's screen; anything else is passed in (or read from SDL).
+/// When nothing else is passed in (or read from SDL).
 pub const DEFAULT_SIZE: (usize, usize) = (1024, 768);
 pub const TEX: usize = 1024;
 
@@ -400,7 +400,7 @@ impl Renderer {
     /// The cutting mat: the desk plane z = 0 in perspective, with its grid
     /// drawn per pixel so lines stay one pixel sharp at any distance. Fine lines
     /// fade out where they would crowd closer than a few pixels. Rows are split
-    /// across the cores (the Brick has four).
+    /// across up to four cores.
     pub fn mat(&self, fb: &mut [u32], cam: &Cam, lamp: &Lamp) {
         let c0 = cam.to_cam([0.0, 0.0, 0.0]);
         let cx1 = cam.to_cam([1.0, 0.0, 0.0]);
@@ -584,7 +584,7 @@ impl Renderer {
         let core = 1.0 - (1.0 - strength as f64 / 3.0).powi(3);
         let dark = (256.0 * (1.0 - core)) as u32;
         // Inside the inner outline the shadow is flat: those pixels skip the
-        // distance work (most of a large shadow on the uConsole).
+        // distance work (most of a large shadow).
         let mut solid = vec![(1usize, 0usize); self.h];
         fill_spans(&inner, self.w, self.h, |y, xa, xb| solid[y] = (xa, xb));
         let mul = |c: u32, k: u32| ((((c >> 16) & 255) * k >> 8) << 16) | ((((c >> 8) & 255) * k >> 8) << 8) | ((c & 255) * k >> 8);
@@ -637,7 +637,7 @@ impl Renderer {
 
 /// Draws the crease ink into the paper textures. Kept apart from the renderer
 /// so the live app can run it on its own thread: inking a fold takes long
-/// enough on the Brick to show as a stutter.
+/// enough on a slow machine to show as a stutter.
 pub struct Inker {
     base: Vec<u32>,
     /// Base paper plus the settled relief of every old crease, drawn once.

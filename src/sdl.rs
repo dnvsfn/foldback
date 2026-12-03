@@ -1,13 +1,15 @@
-//! A dozen SDL2 calls, loaded at runtime with dlopen. The Brick's NextUI draws
-//! through the system libSDL2 (GLES underneath) and reads buttons through
-//! SDL's joystick API, so foldback does the same and needs no SDL at build
-//! time. On a Mac the same code opens a window through Homebrew's SDL2.
+//! A few SDL2 calls, loaded at runtime with dlopen, so one build works with
+//! whatever libSDL2 the machine has and needs no SDL at build time. Gamepads go
+//! through SDL's game controller API, which knows most pads; `controls.txt` can
+//! describe one it doesn't.
 
 use libloading::Library;
-use std::ffi::{c_char, c_int, c_void, CStr};
+use crate::controls::{button, Controls, Input, Stick};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 const INIT_VIDEO: u32 = 0x20;
-const INIT_JOYSTICK: u32 = 0x200;
+/// Brings the joystick subsystem with it.
+const INIT_GAMECONTROLLER: u32 = 0x2000;
 const INIT_EVENTS: u32 = 0x4000;
 const WINDOWPOS_CENTERED: c_int = 0x2FFF_0000;
 const WINDOW_SHOWN: u32 = 0x4;
@@ -23,63 +25,12 @@ const EV_QUIT: u32 = 0x100;
 const EV_KEYDOWN: u32 = 0x300;
 const EV_KEYUP: u32 = 0x301;
 const EV_JOYBUTTONDOWN: u32 = 0x603;
-const EV_JOYBUTTONUP: u32 = 0x604;
-const EV_JOYHATMOTION: u32 = 0x602;
-const EV_JOYAXISMOTION: u32 = 0x600;
-/// SDL_SCANCODE_POWER. NextUI's tg5040 platform.h has CODE_POWER = 102: the
-/// Brick's power button arrives as this key.
+const EV_JOYDEVICEADDED: u32 = 0x605;
+const EV_PADAXIS: u32 = 0x650;
+const EV_PADBUTTONDOWN: u32 = 0x651;
+const EV_PADBUTTONUP: u32 = 0x652;
+/// SDL_SCANCODE_POWER: on a handheld the power button can arrive as this key.
 const SCANCODE_POWER: i32 = 102;
-
-// NextUI's tg5040 joystick button numbers (workspace/tg5040/platform/platform.h).
-const JOY_B: u8 = 0;
-const JOY_A: u8 = 1;
-const JOY_Y: u8 = 2;
-const JOY_X: u8 = 3;
-const JOY_L1: u8 = 4;
-const JOY_R1: u8 = 5;
-const JOY_START: u8 = 7;
-const JOY_MENU: u8 = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Input {
-    /// A / space: get on with it.
-    Advance,
-    /// X / d: hold the diagram view.
-    Diagram,
-    /// Start / p.
-    Pause,
-    /// Y / n held down, and let go: hold it to start a new sheet.
-    NewDown,
-    NewUp,
-    /// L1 / s: save the crease drawing as it is now.
-    SaveDrawing,
-    /// R1 / f: save the frame on screen.
-    SaveFrame,
-    /// The power button: save and get out of the way so the device can sleep.
-    Power,
-    /// B / Menu / Esc / q.
-    Quit,
-    /// D-pad or arrow keys: choose among offered folds.
-    Left,
-    Right,
-    Up,
-    Down,
-    /// Any other key or button: counts as someone being there.
-    Other,
-}
-
-/// Whose button numbering the gamepad uses.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Pad {
-    /// Unknown pad: buttons only count as activity.
-    Other,
-    /// The Brick under NextUI (FOLDBACK_PAD=nextui, set by its launcher).
-    NextUi,
-    /// The uConsole's built-in pad in game mode, found by its name. From
-    /// clockworkpi/uConsole keymaps.ino: HID buttons A=2 B=3 X=1 Y=4
-    /// select=9 start=10 (SDL counts from 0), D-pad on the X/Y axes.
-    UConsole,
-}
 
 type Ptr = *mut c_void;
 
@@ -96,13 +47,9 @@ pub struct Sdl {
     /// The size frames are drawn at: the screen's own when fullscreen.
     pub w: usize,
     pub h: usize,
-    /// Which numbering the gamepad uses. NextUI's is only used when the
-    /// Brick's launcher asks: in it button 0 means quit, which on another pad
-    /// could be anything.
-    pub pad: Pad,
-    /// Last D-pad direction seen on each analog axis (-1, 0, 1), so a held
-    /// direction counts once.
-    axes: [i8; 2],
+    controls: Controls,
+    stick: Stick,
+    pads: Pads,
     _lib: Library,
     window: Ptr,
     renderer: Ptr,
@@ -116,6 +63,49 @@ pub struct Sdl {
     destroy_window: unsafe extern "C" fn(Ptr),
 }
 
+/// The calls that open a gamepad when one appears.
+struct Pads {
+    name: unsafe extern "C" fn(c_int) -> *const c_char,
+    guid: unsafe extern "C" fn(c_int) -> Guid,
+    guid_text: unsafe extern "C" fn(Guid, *mut c_char, c_int),
+    add_mapping: unsafe extern "C" fn(*const c_char) -> c_int,
+    known: unsafe extern "C" fn(c_int) -> c_int,
+    open: unsafe extern "C" fn(c_int) -> Ptr,
+    open_raw: unsafe extern "C" fn(c_int) -> Ptr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Guid([u8; 16]);
+
+impl Pads {
+    /// Open the pad at this device index, with the mapping from controls.txt if
+    /// there is one.
+    fn connect(&self, index: c_int, mapping: Option<&str>) {
+        unsafe {
+            let name = (self.name)(index);
+            let name = if name.is_null() { "gamepad".into() } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
+            if let Some(map) = mapping {
+                let mut text: [c_char; 33] = [0; 33];
+                (self.guid_text)((self.guid)(index), text.as_mut_ptr(), 33);
+                let guid = CStr::from_ptr(text.as_ptr()).to_string_lossy().into_owned();
+                let line = CString::new(format!("{guid},{},{map},", name.replace(',', " ")));
+                if line.is_ok_and(|l| (self.add_mapping)(l.as_ptr()) < 0) {
+                    eprintln!("foldback: SDL did not accept the pad line in controls.txt");
+                }
+            }
+            if (self.known)(index) != 0 {
+                (self.open)(index);
+                eprintln!("foldback: gamepad {name}");
+            } else {
+                // Its buttons still say someone is there.
+                (self.open_raw)(index);
+                eprintln!("foldback: SDL has no mapping for gamepad {name}; add a pad line to controls.txt to use it");
+            }
+        }
+    }
+}
+
 fn candidates() -> &'static [&'static str] {
     if cfg!(target_os = "macos") {
         &["/opt/homebrew/lib/libSDL2-2.0.0.dylib", "/usr/local/lib/libSDL2-2.0.0.dylib", "libSDL2-2.0.0.dylib"]
@@ -126,9 +116,8 @@ fn candidates() -> &'static [&'static str] {
 
 impl Sdl {
     /// Opens a window. With `size` None and `fullscreen`, frames are drawn at
-    /// the screen's own resolution (1024x768 on the Brick, 1280x720 on the
-    /// uConsole); otherwise at `size`, or the Brick's size by default.
-    pub fn open(size: Option<(usize, usize)>, fullscreen: bool) -> Result<Sdl, String> {
+    /// the screen's own resolution; otherwise at `size`, or DEFAULT_SIZE.
+    pub fn open(size: Option<(usize, usize)>, fullscreen: bool, controls: Controls) -> Result<Sdl, String> {
         let lib = candidates()
             .iter()
             .find_map(|p| unsafe { Library::new(*p) }.ok())
@@ -145,14 +134,11 @@ impl Sdl {
             let create_renderer = sym!("SDL_CreateRenderer", unsafe extern "C" fn(Ptr, c_int, u32) -> Ptr);
             let create_texture = sym!("SDL_CreateTexture", unsafe extern "C" fn(Ptr, u32, c_int, c_int, c_int) -> Ptr);
             let logical = sym!("SDL_RenderSetLogicalSize", unsafe extern "C" fn(Ptr, c_int, c_int) -> c_int);
-            let num_joy = sym!("SDL_NumJoysticks", unsafe extern "C" fn() -> c_int);
-            let open_joy = sym!("SDL_JoystickOpen", unsafe extern "C" fn(c_int) -> Ptr);
             let show_cursor = sym!("SDL_ShowCursor", unsafe extern "C" fn(c_int) -> c_int);
             let desktop_mode = sym!("SDL_GetDesktopDisplayMode", unsafe extern "C" fn(c_int, *mut DisplayMode) -> c_int);
-            let joy_name = sym!("SDL_JoystickName", unsafe extern "C" fn(Ptr) -> *const c_char);
             let err = || CStr::from_ptr(get_error()).to_string_lossy().into_owned();
 
-            if init(INIT_VIDEO | INIT_JOYSTICK | INIT_EVENTS) != 0 {
+            if init(INIT_VIDEO | INIT_GAMECONTROLLER | INIT_EVENTS) != 0 {
                 return Err(format!("SDL_Init: {}", err()));
             }
             let (w, h) = match size {
@@ -186,24 +172,23 @@ impl Sdl {
             if texture.is_null() {
                 return Err(format!("SDL_CreateTexture: {}", err()));
             }
-            let mut pad = if std::env::var("FOLDBACK_PAD").is_ok_and(|v| v == "nextui") { Pad::NextUi } else { Pad::Other };
-            for i in 0..num_joy() {
-                let j = open_joy(i);
-                if !j.is_null() && pad == Pad::Other {
-                    let name = joy_name(j);
-                    if !name.is_null() && CStr::from_ptr(name).to_string_lossy().contains("uConsole") {
-                        pad = Pad::UConsole;
-                    }
-                }
-            }
             if fullscreen {
                 show_cursor(0);
             }
             Ok(Sdl {
                 w,
                 h,
-                pad,
-                axes: [0, 0],
+                controls,
+                stick: Stick::default(),
+                pads: Pads {
+                    name: sym!("SDL_JoystickNameForIndex", unsafe extern "C" fn(c_int) -> *const c_char),
+                    guid: sym!("SDL_JoystickGetDeviceGUID", unsafe extern "C" fn(c_int) -> Guid),
+                    guid_text: sym!("SDL_JoystickGetGUIDString", unsafe extern "C" fn(Guid, *mut c_char, c_int)),
+                    add_mapping: sym!("SDL_GameControllerAddMapping", unsafe extern "C" fn(*const c_char) -> c_int),
+                    known: sym!("SDL_IsGameController", unsafe extern "C" fn(c_int) -> c_int),
+                    open: sym!("SDL_GameControllerOpen", unsafe extern "C" fn(c_int) -> Ptr),
+                    open_raw: sym!("SDL_JoystickOpen", unsafe extern "C" fn(c_int) -> Ptr),
+                },
                 window,
                 renderer,
                 texture,
@@ -234,7 +219,12 @@ impl Sdl {
         let mut ev = [0u64; 8];
         while unsafe { (self.poll_event)(ev.as_mut_ptr() as *mut u8) } != 0 {
             let b: &[u8; 64] = unsafe { &*(ev.as_ptr() as *const [u8; 64]) };
-            out.extend(decode(b, self.pad, &mut self.axes));
+            // Sent for each pad there at startup, too.
+            if u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) == EV_JOYDEVICEADDED {
+                let index = i32::from_ne_bytes([b[8], b[9], b[10], b[11]]);
+                self.pads.connect(index, self.controls.pad.as_deref());
+            }
+            out.extend(decode(b, &self.controls, &mut self.stick));
         }
         out
     }
@@ -242,90 +232,26 @@ impl Sdl {
 
 /// One SDL_Event (as raw bytes) to an input, if it is one. Offsets follow
 /// SDL2's structs: type at 0; for keys, repeat at 13, scancode at 16, keycode
-/// at 20; for joystick buttons the button at 12; for hats the value at 13;
-/// for axes the axis at 12 and an i16 value at 16.
-fn decode(b: &[u8; 64], pad: Pad, axes: &mut [i8; 2]) -> Option<Input> {
+/// at 20; for buttons the button at 12; for axes the axis at 12 and an i16
+/// value at 16.
+fn decode(b: &[u8; 64], controls: &Controls, stick: &mut Stick) -> Option<Input> {
     let typ = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
     match typ {
         EV_QUIT => Some(Input::Quit),
         EV_KEYDOWN | EV_KEYUP => {
+            let down = typ == EV_KEYDOWN;
             let repeat = b[13] != 0;
             let scancode = i32::from_ne_bytes([b[16], b[17], b[18], b[19]]);
             let sym = i32::from_ne_bytes([b[20], b[21], b[22], b[23]]);
-            let down = typ == EV_KEYDOWN;
-            // The uConsole pad in keyboard mode types j/k/u/i for A/B/X/Y,
-            // space for select and Return for start.
-            let i = match (sym, down) {
-                _ if scancode == SCANCODE_POWER => down.then_some(Input::Power),
-                (0x1b | 0x71 | 0x6b, true) => Some(Input::Quit), // Esc, q, k (B)
-                (0x20 | 0x6a, true) => Some(Input::Advance),     // space, j (A)
-                (0x64 | 0x75, true) => Some(Input::Diagram),     // d, u (X)
-                (0x70 | 0x0d, true) => Some(Input::Pause),       // p, Return (start)
-                (0x6e | 0x69, true) => Some(Input::NewDown),     // n, i (Y)
-                (0x6e | 0x69, false) => Some(Input::NewUp),
-                (0x73, true) => Some(Input::SaveDrawing), // s
-                (0x66, true) => Some(Input::SaveFrame),   // f
-                (0x4000_0050, true) => Some(Input::Left),
-                (0x4000_004F, true) => Some(Input::Right),
-                (0x4000_0052, true) => Some(Input::Up),
-                (0x4000_0051, true) => Some(Input::Down),
-                (_, true) => Some(Input::Other),
-                _ => None,
-            };
-            i.filter(|_| !repeat)
-        }
-        EV_JOYBUTTONDOWN | EV_JOYBUTTONUP => {
-            let down = typ == EV_JOYBUTTONDOWN;
-            let named = match pad {
-                Pad::NextUi => match (b[12], down) {
-                    (JOY_A, true) => Some(Input::Advance),
-                    (JOY_X, true) => Some(Input::Diagram),
-                    (JOY_START, true) => Some(Input::Pause),
-                    (JOY_Y, true) => Some(Input::NewDown),
-                    (JOY_Y, false) => Some(Input::NewUp),
-                    (JOY_B | JOY_MENU, true) => Some(Input::Quit),
-                    (JOY_L1, true) => Some(Input::SaveDrawing),
-                    (JOY_R1, true) => Some(Input::SaveFrame),
-                    _ => None,
-                },
-                Pad::UConsole => match (b[12], down) {
-                    (1, true) => Some(Input::Advance),     // A
-                    (2, true) => Some(Input::Quit),        // B
-                    (0, true) => Some(Input::Diagram),     // X
-                    (3, true) => Some(Input::NewDown),     // Y
-                    (3, false) => Some(Input::NewUp),
-                    (8, true) => Some(Input::SaveDrawing), // select
-                    (9, true) => Some(Input::Pause),       // start
-                    _ => None,
-                },
-                Pad::Other => None,
-            };
-            // Anything else pressed still says someone is there.
-            named.or(down.then_some(Input::Other))
-        }
-        EV_JOYHATMOTION => match b[13] {
-            1 => Some(Input::Up),
-            2 => Some(Input::Right),
-            4 => Some(Input::Down),
-            8 => Some(Input::Left),
-            _ => None,
-        },
-        EV_JOYAXISMOTION if pad == Pad::UConsole && b[12] < 2 => {
-            let axis = b[12] as usize;
-            let v = i16::from_ne_bytes([b[16], b[17]]);
-            let dir: i8 = if v < -16000 { -1 } else if v > 16000 { 1 } else { 0 };
-            if dir == axes[axis] {
-                return None;
+            if scancode == SCANCODE_POWER {
+                return (down && !repeat).then_some(Input::Power);
             }
-            axes[axis] = dir;
-            match (axis, dir) {
-                (0, -1) => Some(Input::Left),
-                (0, 1) => Some(Input::Right),
-                (1, -1) => Some(Input::Up),
-                (1, 1) => Some(Input::Down),
-                _ => None,
-            }
+            controls.key(sym, down).filter(|_| !repeat)
         }
+        EV_PADBUTTONDOWN | EV_PADBUTTONUP => button(b[12], typ == EV_PADBUTTONDOWN),
+        EV_PADAXIS => stick.axis(b[12], i16::from_ne_bytes([b[16], b[17]])),
+        // Any pad's raw button, mapped or not: someone is there.
+        EV_JOYBUTTONDOWN => Some(Input::Other),
         _ => None,
     }
 }
@@ -343,108 +269,51 @@ impl Drop for Sdl {
 mod tests {
     use super::*;
 
-    fn key(down: bool, scancode: i32, sym: i32, repeat: bool) -> [u8; 64] {
+    fn event(typ: u32, set: &[(usize, &[u8])]) -> [u8; 64] {
         let mut b = [0u8; 64];
-        b[..4].copy_from_slice(&(if down { EV_KEYDOWN } else { EV_KEYUP }).to_ne_bytes());
-        b[13] = repeat as u8;
-        b[16..20].copy_from_slice(&scancode.to_ne_bytes());
-        b[20..24].copy_from_slice(&sym.to_ne_bytes());
+        b[..4].copy_from_slice(&typ.to_ne_bytes());
+        for (at, v) in set {
+            b[*at..at + v.len()].copy_from_slice(v);
+        }
         b
     }
 
-    fn button(down: bool, n: u8) -> [u8; 64] {
-        let mut b = [0u8; 64];
-        b[..4].copy_from_slice(&(if down { EV_JOYBUTTONDOWN } else { EV_JOYBUTTONUP }).to_ne_bytes());
-        b[12] = n;
-        b
+    fn key(down: bool, scancode: i32, sym: i32, repeat: bool) -> [u8; 64] {
+        let typ = if down { EV_KEYDOWN } else { EV_KEYUP };
+        event(typ, &[(13, &[repeat as u8]), (16, &scancode.to_ne_bytes()), (20, &sym.to_ne_bytes())])
+    }
+
+    fn read(b: [u8; 64]) -> Option<Input> {
+        decode(&b, &Controls::default(), &mut Stick::default())
     }
 
     #[test]
-    fn keyboard() {
-        assert_eq!(decode(&key(true, 44, 0x20, false), Pad::Other, &mut [0; 2]), Some(Input::Advance));
-        assert_eq!(decode(&key(true, 44, 0x20, true), Pad::Other, &mut [0; 2]), None, "key repeat is ignored");
-        assert_eq!(decode(&key(true, 22, 0x73, false), Pad::Other, &mut [0; 2]), Some(Input::SaveDrawing));
-        assert_eq!(decode(&key(false, 17, 0x6e, false), Pad::Other, &mut [0; 2]), Some(Input::NewUp));
-        assert_eq!(decode(&key(true, 4, 0x61, false), Pad::Other, &mut [0; 2]), Some(Input::Other), "an unmapped key still counts");
-        assert_eq!(decode(&key(false, 4, 0x61, false), Pad::Other, &mut [0; 2]), None);
+    fn keys() {
+        assert_eq!(read(key(true, 44, 0x20, false)), Some(Input::Advance));
+        assert_eq!(read(key(true, 44, 0x20, true)), None, "key repeat is ignored");
+        assert_eq!(read(key(false, 17, 0x6e, false)), Some(Input::NewUp));
+        let (c, _) = Controls::parse("key j advance");
+        assert_eq!(decode(&key(true, 13, 0x6a, false), &c, &mut Stick::default()), Some(Input::Advance));
     }
 
     #[test]
     fn power_button_is_scancode_102_whatever_the_keycode() {
-        assert_eq!(decode(&key(true, SCANCODE_POWER, 0x4000_0066, false), Pad::NextUi, &mut [0; 2]), Some(Input::Power));
-        assert_eq!(decode(&key(true, SCANCODE_POWER, 0, false), Pad::Other, &mut [0; 2]), Some(Input::Power));
-        assert_eq!(decode(&key(false, SCANCODE_POWER, 0x4000_0066, false), Pad::NextUi, &mut [0; 2]), None, "only on press");
+        assert_eq!(read(key(true, SCANCODE_POWER, 0x4000_0066, false)), Some(Input::Power));
+        assert_eq!(read(key(true, SCANCODE_POWER, 0, false)), Some(Input::Power));
+        assert_eq!(read(key(false, SCANCODE_POWER, 0x4000_0066, false)), None, "only on press");
     }
 
     #[test]
-    fn nextui_buttons() {
-        assert_eq!(decode(&button(true, JOY_A), Pad::NextUi, &mut [0; 2]), Some(Input::Advance));
-        assert_eq!(decode(&button(true, JOY_B), Pad::NextUi, &mut [0; 2]), Some(Input::Quit));
-        assert_eq!(decode(&button(true, JOY_MENU), Pad::NextUi, &mut [0; 2]), Some(Input::Quit));
-        assert_eq!(decode(&button(true, JOY_L1), Pad::NextUi, &mut [0; 2]), Some(Input::SaveDrawing));
-        assert_eq!(decode(&button(true, JOY_R1), Pad::NextUi, &mut [0; 2]), Some(Input::SaveFrame));
-        assert_eq!(decode(&button(false, JOY_Y), Pad::NextUi, &mut [0; 2]), Some(Input::NewUp));
-    }
-
-    fn axis(n: u8, v: i16) -> [u8; 64] {
-        let mut b = [0u8; 64];
-        b[..4].copy_from_slice(&EV_JOYAXISMOTION.to_ne_bytes());
-        b[12] = n;
-        b[16..18].copy_from_slice(&v.to_ne_bytes());
-        b
-    }
-
-    fn hat(v: u8) -> [u8; 64] {
-        let mut b = [0u8; 64];
-        b[..4].copy_from_slice(&EV_JOYHATMOTION.to_ne_bytes());
-        b[13] = v;
-        b
+    fn gamepads() {
+        assert_eq!(read(event(EV_PADBUTTONDOWN, &[(12, &[0])])), Some(Input::Advance));
+        assert_eq!(read(event(EV_PADBUTTONUP, &[(12, &[3])])), Some(Input::NewUp));
+        assert_eq!(read(event(EV_PADAXIS, &[(12, &[0]), (16, &(-32768i16).to_ne_bytes())])), Some(Input::Left));
     }
 
     #[test]
-    fn uconsole_game_mode_buttons_and_dpad() {
-        let mut ax = [0i8; 2];
-        let u = Pad::UConsole;
-        assert_eq!(decode(&button(true, 1), u, &mut ax), Some(Input::Advance), "A");
-        assert_eq!(decode(&button(true, 2), u, &mut ax), Some(Input::Quit), "B");
-        assert_eq!(decode(&button(true, 0), u, &mut ax), Some(Input::Diagram), "X");
-        assert_eq!(decode(&button(true, 9), u, &mut ax), Some(Input::Pause), "start");
-        assert_eq!(decode(&button(true, 15), u, &mut ax), Some(Input::Other));
-        // D-pad: the firmware sends 0 / 511 / 1023, which SDL scales to about -32768 / 0 / 32767.
-        assert_eq!(decode(&axis(0, -32768), u, &mut ax), Some(Input::Left));
-        assert_eq!(decode(&axis(0, -32000), u, &mut ax), None, "held left counts once");
-        assert_eq!(decode(&axis(0, 0), u, &mut ax), None, "back to centre is not a press");
-        assert_eq!(decode(&axis(0, 32767), u, &mut ax), Some(Input::Right));
-        assert_eq!(decode(&axis(1, 32767), u, &mut ax), Some(Input::Down));
-        assert_eq!(decode(&axis(3, 32767), u, &mut ax), None, "other axes are ignored");
-        assert_eq!(decode(&axis(0, -32768), Pad::Other, &mut [0; 2]), None, "unknown pads' axes are ignored");
-    }
-
-    #[test]
-    fn uconsole_keyboard_mode_and_arrows() {
-        let k = |sym| decode(&key(true, 0, sym, false), Pad::Other, &mut [0; 2]);
-        assert_eq!(k(0x6a), Some(Input::Advance), "j = A");
-        assert_eq!(k(0x6b), Some(Input::Quit), "k = B");
-        assert_eq!(k(0x75), Some(Input::Diagram), "u = X");
-        assert_eq!(k(0x69), Some(Input::NewDown), "i = Y");
-        assert_eq!(k(0x0d), Some(Input::Pause), "Return = start");
-        assert_eq!(k(0x4000_0050), Some(Input::Left));
-        assert_eq!(k(0x4000_0051), Some(Input::Down));
-    }
-
-    #[test]
-    fn brick_dpad_hat() {
-        assert_eq!(decode(&hat(8), Pad::NextUi, &mut [0; 2]), Some(Input::Left));
-        assert_eq!(decode(&hat(2), Pad::NextUi, &mut [0; 2]), Some(Input::Right));
-        assert_eq!(decode(&hat(0), Pad::NextUi, &mut [0; 2]), None, "centred");
-    }
-
-    #[test]
-    fn other_pads_never_quit() {
-        // Without NextUI's numbering, button 0 (NextUI's B = quit) is just activity.
+    fn unmapped_pads_never_quit() {
         for n in 0..16 {
-            assert_eq!(decode(&button(true, n), Pad::Other, &mut [0; 2]), Some(Input::Other), "button {n}");
-            assert_eq!(decode(&button(false, n), Pad::Other, &mut [0; 2]), None);
+            assert_eq!(read(event(EV_JOYBUTTONDOWN, &[(12, &[n])])), Some(Input::Other), "button {n}");
         }
     }
 }

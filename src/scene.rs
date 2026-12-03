@@ -663,7 +663,7 @@ mod tests {
 
     #[test]
     fn the_paper_stays_on_screen_at_every_size() {
-        // The Brick, the uConsole, the GameShell.
+        // 4:3, 16:9, and a very small screen.
         for (w, h) in [(1024usize, 768usize), (1280, 720), (320, 240)] {
             for seed in [1u64, 7, 19, 42, 77] {
                 let mut s = Scene::new(Sheet::new(), seed, w, h);
