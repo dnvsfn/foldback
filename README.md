@@ -7,7 +7,7 @@ made stays on the flat sheet as a crease, drawn in origami notation. Over an
 evening the sheet becomes a crease pattern written by its own history. Made for
 the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
 
-![the sheet mid-fold](docs/fold.png)
+![a creased sheet mid-fold under the lamp: dashed ink on the sheet inside, pressed creases on the turning flap](docs/screenshot.jpg)
 
 ## Concept
 
@@ -34,12 +34,15 @@ the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
   in quarter grids, diagonals and 22.5° families.
 - **Notation.** Valley folds are dashed, mountain folds dash-dot, as seen from
   the front of the sheet. The back shows the ink faintly through the paper.
-- **Ink darkness = how recent.** The newest creases are darkest and fade over
-  about three cycles to a faint floor. Folds that keep coming back (midlines,
-  diagonals) stack up and wear into solid lines, the way a much-used crease
-  would. After an evening (about 250 cycles):
+- **Relief is history, ink is recent.** Every crease is pressed into the paper
+  the moment it's made, for good: ridges and grooves with a lit and a shadowed
+  edge, reversed on the back. Ink is only how recent it is: the newest creases
+  are darkest, and after about 10 cycles the ink is gone and the relief stays.
+  So the folded form still shows everything the sheet has done. Folds that keep
+  coming back (midlines, diagonals) stack up and wear into solid lines, the way
+  a much-used crease would. After an evening (about 250 cycles):
 
-![a sheet after an evening](docs/evening.png)
+![a sheet after an evening](docs/evening.jpg)
 
 - **Light from the subject.** White paper on a grey self-healing cutting mat,
   its printed grid at 1 cm (for a 15 cm sheet) with heavier lines every 5. One
@@ -154,12 +157,6 @@ breakdown. While running, the log gets a line a minute with frame times; `FOLDBA
 frames over 60 ms. To test the live loop without a window (and without taking
 a screen's keyboard focus): `SDL_VIDEODRIVER=offscreen foldback`. Headless
 frames can press keys: `--frames DIR --at 6,8 --press 1:right,7:a`.
-
-## Choosing a look (temporary)
-
-`FOLDBACK_LOOK` picks how the paper keeps its history while one is chosen: `a`
-(default) old creases fade to faint ink; `b` quieter ink and paper fibre; `c`
-every crease pressed into the paper as relief, ink only on recent folds.
 
 ## License
 
