@@ -35,12 +35,12 @@ the TrimUI Brick (1024×768, NextUI); runs on a Mac too.
 - **Notation.** Valley folds are dashed, mountain folds dash-dot, as seen from
   the front of the sheet. The back shows the ink faintly through the paper.
 - **Relief is history, ink is recent.** Every crease is pressed into the paper
-  the moment it's made, for good: ridges and grooves with a lit and a shadowed
-  edge, reversed on the back. Ink is only how recent it is: the newest creases
-  are darkest, and after about 10 cycles the ink is gone and the relief stays.
-  So the folded form still shows everything the sheet has done. Folds that keep
-  coming back (midlines, diagonals) stack up and wear into solid lines, the way
-  a much-used crease would. After an evening (about 250 cycles):
+  the moment it's made: ridges and grooves with a lit and a shadowed edge,
+  reversed on the back. The newest creases are sharp and inked darkest. Over
+  about 10 cycles the ink goes and the relief eases to a faint level, where it
+  stays, so the folded form still shows what the sheet has done. Folds that
+  keep coming back (midlines, diagonals) wear in darker, up to a ceiling, so a
+  very old sheet stays paper. After an evening (about 250 cycles):
 
 ![a sheet after an evening](docs/evening.jpg)
 
