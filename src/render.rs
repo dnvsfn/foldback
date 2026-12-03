@@ -317,17 +317,28 @@ pub struct Renderer {
 }
 
 /// Ink darkness by age in folds: newest darkest, then gone. What stays is the
-/// crease itself, pressed into the paper as relief (see `relief`). Folds that
-/// recur (midlines, diagonals) stack up and read as worn creases.
+/// crease itself, pressed into the paper as relief (see `relief`): sharp when
+/// new, easing with the ink to a faint level. Folds that recur (midlines,
+/// diagonals) build that up to a ceiling and read as worn creases.
 pub const INK_NEW: f32 = 0.80;
 const INK_TAU: f32 = 12.0;
-/// Past this age a crease carries no ink (exp(-4) of it is left).
+/// Past this age a crease carries no ink (exp(-4) of it is left), and its
+/// relief has settled.
 const INK_AGE: u32 = 48;
+/// How much of its relief a settled crease keeps.
+const RELIEF_FLOOR: f32 = 0.5;
+/// The most settled relief may darken the paper, however many creases cross.
+const RELIEF_MAX: f32 = 0.16;
 /// How far the paper's fibre mottles it.
 const FIBRE: f32 = 0.012;
 
 fn ink_alpha(age: u32) -> f32 {
     if age >= INK_AGE { 0.0 } else { INK_NEW * (-(age as f32) / INK_TAU).exp() }
+}
+
+/// How much relief a crease has left: all of it new, then down to the floor.
+fn relief_amount(age: u32) -> f32 {
+    RELIEF_FLOOR + (1.0 - RELIEF_FLOOR) * ink_alpha(age) / INK_NEW
 }
 
 impl Renderer {
@@ -629,13 +640,14 @@ impl Renderer {
 /// enough on the Brick to show as a stutter.
 pub struct Inker {
     base: Vec<u32>,
-    /// Base paper plus the relief of every crease so far, each pressed once.
-    /// Only the ink on recent creases is redrawn when a fold lands.
-    pressed_front: Vec<u32>,
-    pressed_back: Vec<u32>,
-    /// How many creases are pressed, and the latest fold when they were: a
-    /// sheet with less history than that is a different sheet.
-    pressed: usize,
+    /// Base paper plus the settled relief of every old crease, drawn once.
+    /// Only recent creases are redrawn when a fold lands.
+    settled_front: Vec<u32>,
+    settled_back: Vec<u32>,
+    /// How many creases are settled; how many there were last time, and the
+    /// latest fold then: a sheet with less history is a different sheet.
+    settled: usize,
+    seen: usize,
     latest: u32,
     pub front: Vec<u32>,
     pub back: Vec<u32>,
@@ -644,9 +656,10 @@ pub struct Inker {
 impl Inker {
     pub fn new(base: Vec<u32>) -> Inker {
         Inker {
-            pressed_front: base.clone(),
-            pressed_back: base.clone(),
-            pressed: 0,
+            settled_front: base.clone(),
+            settled_back: base.clone(),
+            settled: 0,
+            seen: 0,
             latest: 0,
             front: base.clone(),
             back: base.clone(),
@@ -654,26 +667,30 @@ impl Inker {
         }
     }
 
-    /// Redraw the crease drawing on both sides of the paper. Every crease is
-    /// pressed in as relief for good; ink darkness says how recent it is (see
-    /// `ink_alpha`). The back shows the ink through the paper, faintly.
+    /// Redraw the crease drawing on both sides of the paper. Every crease stays
+    /// as relief; how sharp that is, and how dark the ink, says how recent it is
+    /// (see `ink_alpha`). The back shows the ink through the paper, faintly.
     pub fn ink(&mut self, creases: &[Crease], latest: u32) {
-        if creases.len() < self.pressed || latest < self.latest {
+        if creases.len() < self.seen || latest < self.latest {
             // A new sheet (or an older one loaded): start over on plain paper.
-            self.pressed_front.copy_from_slice(&self.base);
-            self.pressed_back.copy_from_slice(&self.base);
-            self.pressed = 0;
+            self.settled_front.copy_from_slice(&self.base);
+            self.settled_back.copy_from_slice(&self.base);
+            self.settled = 0;
         }
-        for c in &creases[self.pressed..] {
-            relief(&mut self.pressed_front, &mut self.pressed_back, c);
-        }
-        self.pressed = creases.len();
+        self.seen = creases.len();
         self.latest = latest;
-        self.front.copy_from_slice(&self.pressed_front);
-        self.back.copy_from_slice(&self.pressed_back);
         let age = |c: &Crease| latest.saturating_sub(c.born);
-        let mut recent: Vec<&Crease> = creases.iter().filter(|c| age(c) < INK_AGE).collect();
+        while let Some(c) = creases.get(self.settled).filter(|c| age(c) >= INK_AGE) {
+            relief(&mut self.settled_front, &mut self.settled_back, c, RELIEF_FLOOR, Some(&self.base));
+            self.settled += 1;
+        }
+        self.front.copy_from_slice(&self.settled_front);
+        self.back.copy_from_slice(&self.settled_back);
+        let mut recent: Vec<&Crease> = creases[self.settled..].iter().collect();
         recent.sort_by_key(|c| c.born);
+        for c in &recent {
+            relief(&mut self.front, &mut self.back, c, relief_amount(age(c)), None);
+        }
         for c in recent {
             stroke(&mut self.front, &mut self.back, c, ink_alpha(age(c)));
         }
@@ -699,8 +716,9 @@ pub fn spawn_inker(base: Vec<u32>) -> (std::sync::mpsc::Sender<(Vec<Crease>, u32
 
 /// A crease pressed into the paper: a fine lit edge and a shadowed edge either
 /// side of the line. Mountains are ridges, valleys grooves; from the back each
-/// is the other. Light comes from the upper left of the sheet.
-fn relief(front: &mut [u32], back: &mut [u32], c: &Crease) {
+/// is the other. Light comes from the upper left of the sheet. `amount` scales
+/// it; given the plain paper, it darkens that by at most RELIEF_MAX in all.
+fn relief(front: &mut [u32], back: &mut [u32], c: &Crease, amount: f32, plain: Option<&[u32]>) {
     let s = TEX as f64;
     let (a, b) = ((c.a.x * s, (1.0 - c.a.y) * s), (c.b.x * s, (1.0 - c.b.y) * s));
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -717,10 +735,14 @@ fn relief(front: &mut [u32], back: &mut [u32], c: &Crease) {
                 let i = y * TEX + x;
                 let p = unpack(tex[i]);
                 tex[i] = if bright {
-                    let t = 0.14 * cov;
+                    let t = 0.14 * amount * cov;
                     pack(std::array::from_fn(|j| p[j] + (1.0 - p[j]) * t))
                 } else {
-                    let t = 0.08 * cov;
+                    let room = plain.map_or(1.0, |base| {
+                        let dark = 1.0 - p[1] / unpack(base[i])[1];
+                        (1.0 - dark / RELIEF_MAX).clamp(0.0, 1.0)
+                    });
+                    let t = 0.08 * amount * cov * room;
                     pack(std::array::from_fn(|j| p[j] * (1.0 - t)))
                 };
             });
@@ -861,7 +883,7 @@ mod tests {
     }
 
     #[test]
-    fn pressed_layer_matches_a_full_redraw() {
+    fn settled_layer_matches_a_full_redraw() {
         use crate::geom::v2;
         let mk = |born: u32, y: f64| Crease { a: v2(0.0, y), b: v2(1.0, y + 0.1), kind: Kind::Valley, born, by_hand: false };
         let creases: Vec<Crease> = (0..120).map(|i| mk(i, (i as f64 * 0.37) % 0.85)).collect();
@@ -891,6 +913,31 @@ mod tests {
         let mut later = Renderer::new(W, H);
         later.ink(std::slice::from_ref(&c), 5000);
         assert!(later.front == r.front && later.back == r.back, "and stays as it is");
+    }
+
+    #[test]
+    fn relief_eases_to_a_floor_and_never_piles_up() {
+        use crate::geom::v2;
+        assert!(relief_amount(0) == 1.0 && relief_amount(10) > relief_amount(40));
+        assert_eq!(relief_amount(INK_AGE), RELIEF_FLOOR);
+        assert!(relief_amount(INK_AGE - 1) - RELIEF_FLOOR < 0.02, "no visible step where it settles");
+        // One fold made 300 times over, and 300 more across it, all long ago.
+        let mk = |a, b| Crease { a, b, kind: Kind::Valley, born: 0, by_hand: false };
+        let mut creases = vec![mk(v2(0.0, 0.3), v2(1.0, 0.6)); 300];
+        creases.extend((0..300).map(|i| mk(v2(i as f64 / 300.0, 0.0), v2(0.5, 1.0))));
+        let mut r = Renderer::new(W, H);
+        let plain = r.front.clone();
+        let darkest = |r: &Renderer| {
+            let d = |(&p, &b): (&u32, &u32)| 1.0 - unpack(p)[1] / unpack(b)[1];
+            r.front.iter().zip(&plain).map(d).fold(0.0f32, f32::max)
+        };
+        r.ink(&creases[..1], INK_AGE);
+        let one = darkest(&r);
+        r.ink(&creases, INK_AGE);
+        let many = darkest(&r);
+        assert!(one > 0.02, "one old crease still shows: {one}");
+        assert!(many > one * 1.5, "a fold that recurs wears in: {one} then {many}");
+        assert!(many <= RELIEF_MAX + 0.01, "relief piled up past the ceiling: {many}");
     }
 
     #[test]
